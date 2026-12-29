@@ -3,7 +3,7 @@
 ## Notes: Keeps a list of everything you pickpocket. /gh to open, /gh reset to clear.
 ## Author: Flint
 ## IconTexture: Interface\AddOns\GrabbyHands\Media\GrabbyHands
-## Version: 2.4.0
+## Version: 2.5.0
 ## X-Curse-Project-ID: 1875747
 ## AddonCompartmentFunc: GrabbyHands_OnAddonCompartmentClick
 ## AddonCompartmentFuncOnEnter: GrabbyHands_OnAddonCompartmentEnter

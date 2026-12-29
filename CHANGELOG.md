@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.5.0
+- New Lockboxes window: one button picks the lock on the next box in your bags, then opens it
+- Set a key for it under Key Bindings > AddOns > Grabby Hands, and it works even with the window closed
+- A small button shows up when you have lockboxes; click it, or have the window open by itself instead
+- Shows which boxes your Lockpicking is too low for, and skips any box the game won't let you open
+- Open it with /gh pl or the lockbox button in the main window's title bar
+- Steps aside when Gilded Ledger is installed, so you only get one lockbox window
+
 ## 2.4.0
 - Junkbox contents: what you get from opening a pickpocketed junkbox or lockbox is now tracked, with its own coin and count
 - Session totals: see just this play session, with gold per hour, or switch back to all time

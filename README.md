@@ -12,6 +12,7 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 - **Counts only what you actually loot.** Items left behind because your bags are full aren't counted, and reopening the same mob's pockets doesn't count twice.
 - **Junkbox contents.** Opening a junkbox or lockbox you pickpocketed adds what's inside, with its own coin and box count.
 - **Session and all-time totals.** See just this play session with gold per hour, or everything since your last reset. Show pockets, box contents or both.
+- **Lockboxes window.** One button (or a key you bind) picks the lock on the next lockbox in your bags, then opens it. A small button appears when you have boxes. Steps aside if Gilded Ledger is installed.
 - **Tracks in the background.** It records every pickpocket from the moment you log in, whether the window is open or not.
 - **Vendor and auction prices.** Each item shows its stack value, with vendor and auction totals at the top.
   - Prices come from TSM (VendorSell and DBMarket) when it's installed.
@@ -21,6 +22,8 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 - **Compact window.** Resize it from the bottom-right corner, scale it with Ctrl + mouse wheel, and sort by most picked, A–Z or value.
 - **Minimap button and AddOns menu.** Click to open the list; hover for this session's and all-time totals. Drag the minimap button to move it.
 - **Reset any time.** Clear the list whenever you want. It asks first, and your saved prices are kept.
+
+<p align="center"><img src="media/lockboxes.png" width="330" alt="The Lockboxes window"></p>
 
 ## Install
 
@@ -36,6 +39,7 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 |---|---|
 | `/gh` | Open or close the window |
 | `/gh reset` | Clear the list (asks first) |
+| `/gh pl` | Open the Lockboxes window |
 | `/gh newsession` | Start a new session (one also starts each time you log in) |
 | `/gh report` | Open a copy window with what Grabby Hands saw, to paste if something looks wrong |
 | `/gh print` | List items and totals in chat |

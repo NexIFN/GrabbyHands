@@ -160,6 +160,9 @@ local function InitDB()
     db.prices = db.prices or {}
     db.recent = db.recent or {}
     db.errors = db.errors or {}
+    db.lockbox = db.lockbox or {}
+    db.lockbox.learned = db.lockbox.learned or {}
+    db.lockbox.skill = db.lockbox.skill or {}
     db.view = db.view or {}
     db.view.scope = db.view.scope or "all"
     db.view.src = db.view.src or "pockets"
@@ -172,6 +175,7 @@ end
 local Refresh -- forward
 local ResetPriceMemory -- forward
 local ShowReport -- forward
+local Lockbox = {} -- filled in by the Lockboxes section
 
 local function ResetList()
     db.data = NewData()
@@ -913,6 +917,26 @@ local function BuildWindow()
     SafeScript(close, "OnEnter", function() cx:SetTextColor(1, 0.35, 0.35) end)
     SafeScript(close, "OnLeave", function() cx:SetTextColor(MUTED[1], MUTED[2], MUTED[3]) end)
 
+    -- lockbox window button, left of the close button
+    local lb = CreateFrame("Button", nil, frame)
+    lb:SetSize(22, 22)
+    lb:SetPoint("RIGHT", close, "LEFT", -4, 0)
+    local lbIcon = lb:CreateTexture(nil, "ARTWORK")
+    lbIcon:SetAllPoints()
+    lbIcon:SetTexture("Interface\\Icons\\INV_Misc_Bag_10_Black")
+    lbIcon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+    local lbHl = lb:CreateTexture(nil, "HIGHLIGHT")
+    lbHl:SetAllPoints()
+    lbHl:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.25)
+    SafeScript(lb, "OnClick", function() Lockbox.Toggle() end)
+    SafeScript(lb, "OnEnter", function(self)
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText("Lockboxes")
+        GameTooltip:AddLine("Pick or open the lockboxes in your bags (/gh pl).", 1, 1, 1, true)
+        GameTooltip:Show()
+    end)
+    SafeScript(lb, "OnLeave", function() GameTooltip:Hide() end)
+
     -- View toggles -----------------------------------------------------
     frame.scopeSeg = Segmented(frame, {
         { label = "Session", value = "session", width = 58,
@@ -1280,6 +1304,609 @@ local function Toggle()
 end
 
 ---------------------------------------------------------------------------
+-- Lockboxes: one button (or key) that picks the next locked box in your
+-- bags, or opens it once it's unlocked. A small button shows up while you
+-- have boxes; click it for the window. Steps aside when Gilded Ledger is
+-- loaded, since it has the same window.
+---------------------------------------------------------------------------
+BINDING_HEADER_GRABBYHANDS = "Grabby Hands"
+_G["BINDING_NAME_CLICK GrabbyHandsPickButton:LeftButton"] = "Pick or open the next lockbox"
+
+do
+    local PICK_LOCK = 1804
+    local LOCK_SKILL_LINE = 633
+    -- boxes that stay worth opening once unlocked; others are learned the first time they're seen locked
+    local BOXES = { [4632] = true, [4633] = true, [4634] = true, [4636] = true, [4637] = true, [4638] = true,
+        [5758] = true, [5759] = true, [5760] = true, [16882] = true, [16883] = true, [16884] = true, [16885] = true }
+    local MODES = { button = { "Small button", "window" }, window = { "Opens by itself", "off" }, off = { "Off", "button" } }
+    -- errors that mean "not now", not "not this box"
+    local NOT_NOW = { "SPELL_FAILED_SPELL_IN_PROGRESS", "SPELL_FAILED_NOT_READY", "ERR_SPELL_COOLDOWN",
+        "ERR_ABILITY_COOLDOWN", "ERR_ITEM_COOLDOWN", "SPELL_FAILED_INTERRUPTED", "SPELL_FAILED_MOVING", "ERR_INV_FULL",
+        "ERR_BAG_FULL", "ERR_ITEM_LOCKED", "SPELL_FAILED_AFFECTING_COMBAT", "ERR_NOT_IN_COMBAT", "ERR_LOOT_GONE",
+        "ERR_OBJECT_IS_BUSY", "SPELL_FAILED_CASTER_DEAD" }
+
+    local panel, nudge
+    local picked, failed = {}, {}   -- bag:slot:itemID -> Pick Lock worked / times the game refused it
+    local noLock = {}               -- item IDs whose tooltip shows no lock: never read again
+    local choice, target, lastClick
+    local seen, nudgeCount, nudgeHidden
+    local queued, later = false, false
+    local scanTip
+
+    local function combat() return InCombatLockdown and InCombatLockdown() end
+    local function slotKey(d) return d.bag .. ":" .. d.slot .. ":" .. d.id end
+
+    -- Gilded Ledger has the same window: use its, so there is only one
+    function Lockbox.Deferred()
+        local loaded = (C_AddOns and C_AddOns.IsAddOnLoaded) or IsAddOnLoaded
+        return loaded and Safe(loaded, "GildedLedger") and true or false
+    end
+
+    function Lockbox.Mode()
+        local m = db.lockbox.mode
+        return MODES[m] and m or "button"
+    end
+
+    local function spellName(id)
+        if C_Spell and C_Spell.GetSpellName then return Safe(C_Spell.GetSpellName, id) end
+        if GetSpellInfo then return (Safe(GetSpellInfo, id)) end
+    end
+
+    local function knows(id)
+        return (IsPlayerSpell and Safe(IsPlayerSpell, id)) or (IsSpellKnown and Safe(IsSpellKnown, id)) or false
+    end
+
+    -- Pick Lock by spell ID, by its name, or simply being a rogue (the ID may differ on Forever)
+    local function canPick()
+        if knows(PICK_LOCK) then return true end
+        local name = spellName(PICK_LOCK) or "Pick Lock"
+        if C_Spell and C_Spell.GetSpellInfo and Safe(C_Spell.GetSpellInfo, name) then return true end
+        if GetSpellInfo and Safe(GetSpellInfo, name) then return true end
+        return UnitClass and select(2, UnitClass("player")) == "ROGUE" or false
+    end
+    Lockbox.CanPick = canPick
+
+    local function lastBag()
+        local last = NUM_TOTAL_EQUIPPED_BAG_SLOTS or ((NUM_BAG_SLOTS or 4) + (NUM_REAGENTBAG_SLOTS or 0))
+        local E = Enum and Enum.BagIndex
+        if E and type(E.ReagentBag) == "number" and E.ReagentBag > last then last = E.ReagentBag end
+        return last
+    end
+
+    local function bagSlots()
+        local out, CC = {}, C_Container
+        if not (CC and CC.GetContainerNumSlots) then return out end
+        for bag = 0, lastBag() do
+            for slot = 1, Safe(CC.GetContainerNumSlots, bag) or 0 do
+                local info = Safe(CC.GetContainerItemInfo, bag, slot)
+                if info and info.itemID then out[#out + 1] = { bag = bag, slot = slot, info = info } end
+            end
+        end
+        return out
+    end
+
+    local function tipLines(bag, slot)
+        local lines = {}
+        if C_TooltipInfo and C_TooltipInfo.GetBagItem then
+            local data = Safe(C_TooltipInfo.GetBagItem, bag, slot)
+            for _, l in ipairs(data and data.lines or {}) do lines[#lines + 1] = l.leftText or "" end
+            return lines
+        end
+        if not scanTip then
+            scanTip = CreateFrame("GameTooltip", "GrabbyHandsScanTip", nil, "GameTooltipTemplate")
+            scanTip:SetOwner(WorldFrame, "ANCHOR_NONE")
+        end
+        scanTip:ClearLines()
+        scanTip:SetBagItem(bag, slot)
+        for i = 1, scanTip:NumLines() or 0 do
+            local fs = _G["GrabbyHandsScanTipTextLeft" .. i]
+            lines[#lines + 1] = fs and fs:GetText() or ""
+        end
+        return lines
+    end
+
+    local function plainText(s)
+        if type(s) ~= "string" or IsSecret(s) then return "" end
+        return (s:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", ""))
+    end
+
+    -- Your Lockpicking: from the game, else the last value it told you in chat, kept per character
+    local function charKey() return Safe(UnitGUID, "player") or "me" end
+    function Lockbox.Skill()
+        local rank
+        if C_SkillInfo and C_SkillInfo.GetSkillLineInfoByID then
+            local t = Safe(C_SkillInfo.GetSkillLineInfoByID, LOCK_SKILL_LINE)
+            if type(t) == "table" and not IsSecret(t.rank) then rank = tonumber(t.rank) end
+        end
+        if not rank and GetNumSkillLines and GetSkillLineInfo then
+            for i = 1, Safe(GetNumSkillLines) or 0 do
+                local name, _, _, r = Safe(GetSkillLineInfo, i)
+                if type(name) == "string" and not IsSecret(name) and name:lower():find("lockpick", 1, true) then
+                    rank = tonumber(r)
+                    break
+                end
+            end
+        end
+        local saved = db.lockbox.skill
+        if rank and rank > 0 then
+            saved[charKey()] = rank
+            return rank
+        end
+        return saved[charKey()]
+    end
+
+    local function itemName(id, info)
+        local getter = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+        local n = getter and Safe(getter, id)
+        if type(n) == "string" and not IsSecret(n) then return n end
+        return (info and info.hyperlink and info.hyperlink:match("%[(.-)%]")) or ("item " .. id)
+    end
+
+    function Lockbox.Scan()
+        local locked, unlocked, learned = {}, {}, db.lockbox.learned
+        local word = LOCKED or "Locked"
+        for _, s in ipairs(bagSlots()) do
+            local id, info = s.info.itemID, s.info
+            if not noLock[id] then
+                local lines = tipLines(s.bag, s.slot)
+                local isLocked, need, readable = false, nil, #lines > 0
+                for _, l in ipairs(lines) do
+                    local p = plainText(l)
+                    if p == word or p:find("^%s*" .. word .. "%s*$") then isLocked = true end
+                    local n = p:match("Lockpicking%D*(%d+)")
+                    if n then need = tonumber(n) end
+                end
+                if isLocked or need ~= nil or BOXES[id] or learned[id] then
+                    learned[id] = true
+                    local d = { bag = s.bag, slot = s.slot, id = id, link = info.hyperlink, icon = info.iconFileID,
+                        quality = info.quality, count = info.stackCount, name = itemName(id, info), need = need }
+                    -- Unlocked only when your Pick Lock worked on it, or its tooltip shows neither "Locked"
+                    -- nor a Lockpicking requirement. Anything uncertain counts as locked.
+                    if picked[slotKey(d)] or (readable and not isLocked and need == nil) then
+                        unlocked[#unlocked + 1] = d
+                    else
+                        d.locked = true
+                        locked[#locked + 1] = d
+                    end
+                elseif #lines > 1 then
+                    noLock[id] = true
+                end
+            end
+        end
+        table.sort(locked, function(a, b)
+            if (a.need or 1000) ~= (b.need or 1000) then return (a.need or 1000) < (b.need or 1000) end
+            return a.bag * 100 + a.slot < b.bag * 100 + b.slot
+        end)
+        local skill = Lockbox.Skill()
+        for _, d in ipairs(locked) do d.tooHard = skill and d.need and d.need > skill end
+        return locked, unlocked, skill
+    end
+
+    -- point the secure button at a macro (only possible outside combat)
+    local function aim(macro, label)
+        if combat() then return false end
+        panel.action:SetAttribute("macrotext", macro or "")
+        panel.action.label:SetText(label)
+        panel.action.ready = macro ~= nil
+        panel.action:Paint()
+        return true
+    end
+
+    local function build()
+        local p = CreateFrame("Frame", "GrabbyHandsLockboxes", UIParent, "BackdropTemplate")
+        panel = p
+        p:SetSize(330, 330)
+        p:SetFrameStrata("HIGH")
+        p:SetClampedToScreen(true)
+        Skin(p, BG, BORDER)
+        p:EnableMouse(true)
+        p:SetMovable(true)
+        p:RegisterForDrag("LeftButton")
+        SafeScript(p, "OnDragStart", p.StartMoving)
+        SafeScript(p, "OnDragStop", function(self)
+            self:StopMovingOrSizing()
+            local a, _, ra, x, y = self:GetPoint()
+            db.lockbox.pos = { a, ra, x, y }
+        end)
+        local pos = db.lockbox.pos
+        if pos then p:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4]) else p:SetPoint("CENTER", -220, 60) end
+
+        local bar = p:CreateTexture(nil, "BACKGROUND", nil, 1)
+        bar:SetPoint("TOPLEFT", 1, -1)
+        bar:SetPoint("TOPRIGHT", -1, -1)
+        bar:SetHeight(44)
+        bar:SetColorTexture(0.11, 0.1, 0.08, 1)
+        local line = p:CreateTexture(nil, "ARTWORK")
+        line:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.45)
+        line:SetHeight(1)
+        line:SetPoint("TOPLEFT", bar, "BOTTOMLEFT")
+        line:SetPoint("TOPRIGHT", bar, "BOTTOMRIGHT")
+        local ic = p:CreateTexture(nil, "ARTWORK")
+        ic:SetSize(28, 28)
+        ic:SetPoint("TOPLEFT", 9, -8)
+        ic:SetTexture("Interface\\Icons\\INV_Misc_Bag_10_Black")
+        ic:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+        p.title = Text(p, "GameFontNormalLarge", ACCENT[1], ACCENT[2], ACCENT[3])
+        p.title:SetPoint("TOPLEFT", 44, -9)
+        p.title:SetShadowOffset(1, -1)
+        p.title:SetText("Lockboxes")
+        p.sub = Text(p, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+        p.sub:SetPoint("TOPLEFT", p.title, "BOTTOMLEFT", 0, -3)
+        local close = CreateFrame("Button", nil, p)
+        close:SetSize(24, 24)
+        close:SetPoint("TOPRIGHT", -6, -10)
+        local cx = Text(close, "GameFontHighlightLarge", MUTED[1], MUTED[2], MUTED[3])
+        cx:SetPoint("CENTER", 0, 1)
+        cx:SetText("x")
+        SafeScript(close, "OnClick", function() p:Hide() end)
+        SafeScript(close, "OnEnter", function() cx:SetTextColor(1, 0.35, 0.35) end)
+        SafeScript(close, "OnLeave", function() cx:SetTextColor(MUTED[1], MUTED[2], MUTED[3]) end)
+
+        p.rows = {}
+        for i = 1, 7 do
+            local r = CreateFrame("Button", nil, p)
+            r:SetSize(310, 24)
+            r:SetPoint("TOPLEFT", 10, -52 - (i - 1) * 24)
+            r:RegisterForClicks("AnyUp")
+            if i % 2 == 0 then
+                local st = r:CreateTexture(nil, "BACKGROUND")
+                st:SetAllPoints()
+                st:SetColorTexture(1, 1, 1, 0.025)
+            end
+            local hl = r:CreateTexture(nil, "HIGHLIGHT")
+            hl:SetAllPoints()
+            hl:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.09)
+            r.icon = r:CreateTexture(nil, "ARTWORK")
+            r.icon:SetSize(16, 16)
+            r.icon:SetPoint("LEFT", 4, 0)
+            r.icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+            r.name = Text(r, "GameFontHighlightSmall")
+            r.name:SetPoint("LEFT", 26, 0)
+            r.name:SetWidth(170)
+            r.name:SetJustifyH("LEFT")
+            r.info = Text(r, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+            r.info:SetPoint("RIGHT", -6, 0)
+            r.info:SetWidth(110)
+            r.info:SetJustifyH("RIGHT")
+            SafeScript(r, "OnEnter", function(self)
+                if not self.d then return end
+                GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+                GameTooltip:SetBagItem(self.d.bag, self.d.slot)
+                GameTooltip:AddLine("Click to do this one next.", ACCENT[1], ACCENT[2], ACCENT[3])
+                GameTooltip:Show()
+            end)
+            SafeScript(r, "OnLeave", function() GameTooltip:Hide() end)
+            SafeScript(r, "OnClick", function(self)
+                if self.d and not combat() then choice = slotKey(self.d); Lockbox.Update() end
+            end)
+            p.rows[i] = r
+        end
+        p.more = Text(p, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+        p.more:SetPoint("TOPLEFT", 14, -52 - 7 * 24 - 2)
+
+        -- The secure button: its click is the cast. It is NOT a child of the window (a window holding a
+        -- secure button becomes protected and can't move or close in combat). It sits over the window out of
+        -- combat and steps aside when combat starts; it can't cast in combat anyway.
+        local b = CreateFrame("Button", "GrabbyHandsPickButton", UIParent, "SecureActionButtonTemplate,BackdropTemplate")
+        b:SetSize(310, 36)
+        b:SetFrameStrata("HIGH")
+        b:SetFrameLevel(p:GetFrameLevel() + 10)
+        Skin(b, { 1, 1, 1, 0.05 }, BORDER)
+        b.label = Text(b, "GameFontHighlight")
+        b.label:SetPoint("CENTER")
+        b.label:SetWidth(296)
+        b.Paint = function(self)
+            if not self.SetBackdropColor then return end
+            if self.ready then
+                self:SetBackdropColor(ACCENT[1], ACCENT[2], ACCENT[3], self.hover and 0.34 or 0.22)
+                self:SetBackdropBorderColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.9)
+                self.label:SetTextColor(1, 1, 1)
+            else
+                self:SetBackdropColor(1, 1, 1, 0.04)
+                self:SetBackdropBorderColor(BORDER[1], BORDER[2], BORDER[3], 1)
+                self.label:SetTextColor(MUTED[1], MUTED[2], MUTED[3])
+            end
+        end
+        function b:Dock()
+            if combat() then return end
+            self:ClearAllPoints()
+            self:SetPoint("BOTTOMLEFT", p, "BOTTOMLEFT", 10, 40)
+            self:SetShown(p:IsShown())
+        end
+        function b:Undock()
+            self:Hide()
+            self:ClearAllPoints()
+            self:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+        end
+        b:RegisterForClicks("AnyUp", "AnyDown")
+        b:SetAttribute("type", "macro")
+        b:HookScript("OnEnter", Guard(function(self)
+            self.hover = true
+            self:Paint()
+            GameTooltip:SetOwner(self, "ANCHOR_TOP")
+            GameTooltip:SetText("Pick or open the next lockbox")
+            GameTooltip:AddLine("Click once per box. You can also set a key for this under Key Bindings > AddOns > Grabby Hands.", 1, 1, 1, true)
+            GameTooltip:Show()
+        end))
+        b:HookScript("OnLeave", Guard(function(self) self.hover = false; self:Paint(); GameTooltip:Hide() end))
+        b:HookScript("PreClick", Guard(function()
+            -- a click while still casting (or looting) is just early, not a refusal
+            local busy = (UnitCastingInfo and UnitCastingInfo("player")) or (UnitChannelInfo and UnitChannelInfo("player"))
+            lastClick = { t = GetTime(), busy = busy and true or false }
+        end))
+        p.action = b
+        p:HookScript("OnShow", Guard(function() b:Dock() end))
+        p:HookScript("OnHide", Guard(function()
+            if not combat() then b:Hide() end
+            C_Timer.After(0, Guard(Lockbox.RefreshNudge))
+        end))
+
+        p.wait = Text(p, "GameFontHighlight", MUTED[1], MUTED[2], MUTED[3])
+        p.wait:SetPoint("BOTTOMLEFT", 10, 50)
+        p.wait:SetWidth(310)
+        p.wait:SetText("In combat: the button comes back when it ends")
+        p.wait:Hide()
+        p.status = Text(p, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+        p.status:SetPoint("BOTTOMLEFT", 12, 24)
+        p.status:SetWidth(210)
+        p.status:SetJustifyH("LEFT")
+        p.foot = Text(p, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+        p.foot:SetPoint("BOTTOMLEFT", 12, 10)
+        p.foot:SetWidth(210)
+        p.foot:SetJustifyH("LEFT")
+        local mode = FlatButton(p, "", { "Small button", "What happens when you have lockboxes: a small button to click, the window opening by itself, or nothing." })
+        mode:SetSize(64, 20)
+        mode:SetPoint("BOTTOMRIGHT", -10, 10)
+        SafeScript(mode, "OnClick", function()
+            db.lockbox.mode = MODES[Lockbox.Mode()][2]
+            Lockbox.Update()
+            Lockbox.RefreshNudge()
+        end)
+        p.modeBtn = mode
+        p:Hide()
+        b:Hide()
+    end
+
+    local function describe(d)
+        if (failed[slotKey(d)] or 0) >= 2 then return "|cfff26b6bcouldn't, skipped|r" end
+        if not d.locked then return "|cff73e68cunlocked: open it|r" end
+        if d.tooHard then return ("|cfff26b6bneeds %d|r"):format(d.need) end
+        return d.need and ("skill %d"):format(d.need) or "locked"
+    end
+
+    -- (also while the window is closed, so the key binding always aims at the next box)
+    function Lockbox.Update()
+        if not panel then return end
+        local locked, unlocked, skill = Lockbox.Scan()
+        local list = {}
+        for _, d in ipairs(locked) do list[#list + 1] = d end
+        for _, d in ipairs(unlocked) do list[#list + 1] = d end
+        for i, r in ipairs(panel.rows) do
+            local d = list[i]
+            r.d = d
+            r:SetShown(d ~= nil)
+            if d then
+                local c = QualityColor(d.quality or 1)
+                r.icon:SetTexture(d.icon or 134400)
+                r.name:SetText(d.name .. (((d.count or 1) > 1) and ("  x" .. d.count) or ""))
+                r.name:SetTextColor(c.r, c.g, c.b)
+                r.info:SetText(describe(d))
+            end
+        end
+        panel.more:SetText(#list > #panel.rows and ("and %d more"):format(#list - #panel.rows) or "")
+        panel.sub:SetText(("%d locked, %d ready to open%s"):format(#locked, #unlocked,
+            skill and (", Lockpicking " .. skill) or ""))
+        panel.modeBtn:SetText(MODES[Lockbox.Mode()][1])
+        panel.modeBtn:SetWidth(Lockbox.Mode() == "window" and 104 or (Lockbox.Mode() == "off" and 40 or 84))
+
+        local name = spellName(PICK_LOCK) or "Pick Lock"
+        local nextLocked
+        for _, d in ipairs(locked) do
+            if not d.tooHard and (failed[slotKey(d)] or 0) < 2 then nextLocked = d break end
+        end
+        if choice then
+            for _, d in ipairs(list) do
+                if slotKey(d) == choice then
+                    if d.locked then nextLocked = d else nextLocked = nil; unlocked = { d } end
+                end
+            end
+        end
+        if combat() then
+            panel.status:SetText("|cfffab84dIn combat: you can still move or close this window.|r")
+            panel.wait:Show()
+            return
+        end
+        target = nil
+        if nextLocked and canPick() then
+            target = slotKey(nextLocked)
+            aim(("/cast %s\n/use %d %d"):format(name, nextLocked.bag, nextLocked.slot),
+                ("%s: %s  (%d left)"):format(name, nextLocked.name, #locked))
+        else
+            local u
+            for _, d in ipairs(unlocked) do if (failed[slotKey(d)] or 0) < 2 then u = d break end end
+            if u then
+                target = slotKey(u)
+                aim(("/use %d %d"):format(u.bag, u.slot), ("Open: %s  (%d left)"):format(u.name, #unlocked))
+            elseif unlocked[1] then
+                aim(nil, "These boxes couldn't be opened")
+            else
+                aim(nil, #locked > 0 and "Your Lockpicking is too low for these" or "No lockboxes in your bags")
+            end
+        end
+        panel.status:SetText(target and "Click once per box, or bind a key." or "")
+        panel.foot:SetText(canPick() and "Click a box to do it next." or "No Pick Lock: opens unlocked boxes only.")
+    end
+
+    function Lockbox.Show()
+        if Lockbox.Deferred() then
+            local GLns = rawget(_G, "GildedLedger")
+            if GLns and GLns.Actions and GLns.Actions.Pick and GLns.Actions.Pick.Show then
+                GLns.Actions.Pick:Show()
+            else
+                print("|cff88ccffGrabby Hands:|r Gilded Ledger is loaded, so its lockbox window is used instead (/gl pl).")
+            end
+            return
+        end
+        if not panel and combat() then
+            Lockbox.wantShow = true
+            print("|cff88ccffGrabby Hands:|r you're in combat; the lockbox window opens when it ends.")
+            return
+        end
+        if not panel then build() end
+        wipe(failed) -- reopening the window tries skipped boxes again
+        panel:Show()
+        Lockbox.RefreshNudge()
+        panel.wait:SetShown(combat() and true or false)
+        Lockbox.Update()
+    end
+
+    function Lockbox.Toggle()
+        if panel and panel:IsShown() then panel:Hide() else Lockbox.Show() end
+    end
+
+    local function buildNudge()
+        local b = CreateFrame("Button", "GrabbyHandsLockboxNudge", UIParent)
+        nudge = b
+        b:SetSize(38, 38)
+        b:SetFrameStrata("MEDIUM")
+        b:SetClampedToScreen(true)
+        b:SetMovable(true)
+        b:RegisterForDrag("LeftButton")
+        b:RegisterForClicks("LeftButtonUp", "RightButtonUp")
+        local border = b:CreateTexture(nil, "BACKGROUND")
+        border:SetPoint("TOPLEFT", -2, 2)
+        border:SetPoint("BOTTOMRIGHT", 2, -2)
+        border:SetColorTexture(ACCENT[1], ACCENT[2], ACCENT[3], 0.9)
+        b.icon = b:CreateTexture(nil, "ARTWORK")
+        b.icon:SetAllPoints()
+        b.icon:SetTexture("Interface\\Icons\\INV_Misc_Bag_10_Black")
+        b.count = b:CreateFontString(nil, "OVERLAY", "NumberFontNormal")
+        b.count:SetPoint("BOTTOMRIGHT", -2, 2)
+        local pos = db.lockbox.nudgePos
+        if pos then b:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4]) else b:SetPoint("CENTER", UIParent, "CENTER", 300, -120) end
+        SafeScript(b, "OnDragStart", b.StartMoving)
+        SafeScript(b, "OnDragStop", function(self)
+            self:StopMovingOrSizing()
+            local a, _, ra, x, y = self:GetPoint()
+            db.lockbox.nudgePos = { a, ra, x, y }
+        end)
+        SafeScript(b, "OnClick", function(self, mouse)
+            if mouse == "RightButton" then nudgeHidden = nudgeCount; self:Hide() return end
+            Lockbox.Show()
+            self:Hide()
+        end)
+        SafeScript(b, "OnEnter", function(self)
+            GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+            GameTooltip:AddLine(("%d lockbox%s to open"):format(nudgeCount or 0, (nudgeCount or 0) == 1 and "" or "es"),
+                ACCENT[1], ACCENT[2], ACCENT[3])
+            GameTooltip:AddLine("Click: open the window.  Right-click: hide until more come.  Drag: move.", 1, 1, 1, true)
+            GameTooltip:Show()
+        end)
+        SafeScript(b, "OnLeave", function() GameTooltip:Hide() end)
+        b:Hide()
+    end
+
+    -- the small button: shown while there are boxes, the window is closed and the mode is "button"
+    function Lockbox.RefreshNudge()
+        local n = nudgeCount or 0
+        local want = not Lockbox.Deferred() and Lockbox.Mode() == "button" and n > 0
+            and not (panel and panel:IsShown()) and not (nudgeHidden and n <= nudgeHidden)
+        if want then
+            if not nudge then buildNudge() end
+            nudge.count:SetText(n)
+            nudge:Show()
+        elseif nudge then
+            nudge:Hide()
+        end
+        if n == 0 then nudgeHidden = nil end
+    end
+
+    local function refresh()
+        if queued or not db or Lockbox.Deferred() then return end
+        local open = panel and panel:IsShown()
+        if combat() then later = true; if not open then return end end
+        if not canPick() and not open and not nudge then return end
+        if not panel and not combat() then build() end
+        queued = true
+        C_Timer.After(0.3, Guard(function()
+            queued = false
+            Lockbox.Update()
+            if combat() then later = true return end
+            nudgeCount = canPick() and #Lockbox.Scan() or 0
+            Lockbox.RefreshNudge()
+            -- open by itself when new boxes turn up (only if you chose that)
+            if Lockbox.Mode() == "window" and canPick() and not (panel and panel:IsShown()) then
+                if seen ~= nil and nudgeCount > seen then Lockbox.Show() end
+            end
+            seen = nudgeCount
+        end))
+    end
+    Lockbox.Refresh = refresh
+
+    local function notNow(message)
+        for _, g in ipairs(NOT_NOW) do if rawget(_G, g) == message then return true end end
+        return false
+    end
+
+    -- the game refused the click within a few seconds: count it against that box
+    local function refused(message)
+        local c = lastClick
+        if not c or c.counted or c.busy or GetTime() - c.t > 3 then return end
+        if message and notNow(message) then return end
+        c.counted = true
+        if not target then return end
+        failed[target] = (failed[target] or 0) + 1
+        refresh()
+    end
+
+    local lv = CreateFrame("Frame")
+    for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "BAG_UPDATE_DELAYED", "ITEM_LOCK_CHANGED", "LOOT_CLOSED",
+        "UNIT_SPELLCAST_SUCCEEDED", "UNIT_SPELLCAST_FAILED", "UI_ERROR_MESSAGE", "PLAYER_REGEN_DISABLED",
+        "PLAYER_REGEN_ENABLED", "CHAT_MSG_SKILL" }) do
+        lv:RegisterEvent(e)
+    end
+    SafeScript(lv, "OnEvent", function(_, event, a1, a2, a3)
+        if not db or Lockbox.Deferred() then return end
+        if event == "PLAYER_ENTERING_WORLD" then
+            seen = nil
+            -- build the (hidden) window now so the key binding works without opening it
+            if not panel and not combat() and canPick() then build() end
+            refresh()
+        elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+            if a1 ~= "player" then return end
+            local spellID = a3
+            local isPick = spellID ~= nil and not IsSecret(spellID) and (spellID == PICK_LOCK
+                or spellName(spellID) == (spellName(PICK_LOCK) or "Pick Lock"))
+            if isPick and target then
+                picked[target] = true
+                choice = nil
+            end
+            if lastClick then lastClick.counted = true end -- it worked
+            if isPick or (lastClick and GetTime() - lastClick.t < 5) then refresh() end
+        elseif event == "UNIT_SPELLCAST_FAILED" then
+            if a1 == "player" then refused() end
+        elseif event == "UI_ERROR_MESSAGE" then
+            refused(not IsSecret(a2) and a2 or nil)
+        elseif event == "PLAYER_REGEN_DISABLED" then
+            if panel then panel.action:Undock(); panel.wait:SetShown(panel:IsShown()) end
+        elseif event == "PLAYER_REGEN_ENABLED" then
+            if panel then panel.wait:Hide(); panel.action:Dock() end
+            if Lockbox.wantShow then Lockbox.wantShow = false; Lockbox.Show() end
+            later = false
+            refresh()
+        elseif event == "CHAT_MSG_SKILL" then
+            -- "Your skill in Lockpicking has increased to 85."
+            if type(a1) == "string" and not IsSecret(a1) then
+                local n = a1:match("[Ll]ockpicking.-(%d+)")
+                if n then db.lockbox.skill[charKey()] = tonumber(n) end
+            end
+        else
+            refresh()
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
 -- Minimap button (the logo). Click to open, drag to move around the map.
 ---------------------------------------------------------------------------
 local minimapBtn
@@ -1383,6 +2010,8 @@ local function ReportText()
     add("Data version ", tostring(db.schema), "  |  TSM ", TSMLoaded() and "yes" or "no",
         "  |  Auctionator ", (Auctionator and "yes" or "no"), "  |  auction source ", db.tsmAH or DEFAULT_TSM_AH)
     add("Showing ", db.view.scope, " / ", db.view.src, "  |  sort ", db.sort)
+    add("Lockboxes: ", Lockbox.Deferred() and "using Gilded Ledger's window" or ("mode " .. Lockbox.Mode()),
+        "  |  Pick Lock ", Lockbox.CanPick() and "yes" or "no", "  |  Lockpicking ", tostring(Lockbox.Skill()))
     for _, pair in ipairs({ { "All time", db.data }, { "Session", db.session } }) do
         local d = pair[2]
         local n, bn = 0, 0
@@ -1546,10 +2175,12 @@ SlashCmdList["GRABBYHANDS"] = Guard(function(msg)
             pcall(BuildMinimapButton)
         end
         print("|cff88ccffGrabby Hands:|r minimap button " .. (db.minimap.hide and "hidden" or "shown"))
+    elseif msg == "lockbox" or msg == "lockboxes" or msg == "pl" then
+        Lockbox.Toggle()
     elseif msg == "scan" then
         StartScan()
     elseif msg == "help" then
-        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh newsession   /gh print  list in chat   /gh scan  AH prices   /gh report   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
+        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh newsession   /gh pl  lockboxes   /gh print  list in chat   /gh scan  AH prices   /gh report   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
     else
         Toggle()
     end
