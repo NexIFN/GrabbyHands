@@ -1,0 +1,63 @@
+name: Release
+
+# Runs when the addon changes on main. If the version in GrabbyHands.toc has
+# no release yet, it builds GrabbyHands.zip, makes the GitHub release and
+# uploads the same zip to CurseForge.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "GrabbyHands/**"
+      - "CHANGELOG.md"
+      - ".github/workflows/release.yml"
+      - ".github/scripts/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        run: |
+          v=$(sed -n 's/^## Version:[[:space:]]*//p' GrabbyHands/GrabbyHands.toc | tr -d '\r[:space:]')
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "v$v is already released, nothing to do."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build zip and notes
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          zip -rq GrabbyHands.zip GrabbyHands
+          python3 .github/scripts/notes.py "${{ steps.ver.outputs.version }}" > notes.md
+          cat notes.md
+
+      - name: GitHub release
+        if: steps.ver.outputs.exists == 'false'
+        run: |
+          gh release create "v${{ steps.ver.outputs.version }}" GrabbyHands.zip \
+            --title "Grabby Hands ${{ steps.ver.outputs.version }}" \
+            --notes-file notes.md --target "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: CurseForge
+        if: steps.ver.outputs.exists == 'false'
+        run: python3 .github/scripts/curseforge.py "${{ steps.ver.outputs.version }}" GrabbyHands.zip notes.md
+        env:
+          CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
