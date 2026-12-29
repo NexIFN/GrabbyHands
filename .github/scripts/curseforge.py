@@ -32,14 +32,31 @@ body = b"".join([
     open(zip_path, "rb").read(), b"\r\n",
     f"--{boundary}--\r\n".encode(),
 ])
-req = urllib.request.Request(
-    f"https://wow.curseforge.com/api/projects/{m.group(1)}/upload-file",
-    data=body, method="POST",
-    headers={"X-Api-Token": token, "Content-Type": f"multipart/form-data; boundary={boundary}"},
-)
-try:
+UA = "GrabbyHands-release/1.0 (+https://github.com/NexIFN/GrabbyHands)"
+
+def call(url, data=None, ctype=None):
+    headers = {"X-Api-Token": token, "User-Agent": UA, "Accept": "application/json"}
+    if ctype:
+        headers["Content-Type"] = ctype
+    req = urllib.request.Request(url, data=data, method="POST" if data else "GET", headers=headers)
     with urllib.request.urlopen(req, timeout=120) as r:
-        print("CurseForge upload OK:", r.read().decode())
+        return r.status, r.read().decode(errors="replace")
+
+# Check the token and the game version first, so a failure says why.
+try:
+    _, versions = call("https://wow.curseforge.com/api/game/versions")
+    found = [v for v in json.loads(versions) if v.get("id") == GAME_VERSION_FOREVER]
+    print("Token OK. Game version", GAME_VERSION_FOREVER, "=", found[0].get("name") if found else "NOT FOUND")
+    if not found:
+        forever = [f'{v.get("id")} {v.get("name")}' for v in json.loads(versions) if "orever" in str(v.get("name"))]
+        print("Versions named Forever:", forever or "none")
 except urllib.error.HTTPError as e:
-    print("CurseForge upload failed:", e.code, e.read().decode())
+    print("Token check failed:", e.code, e.read().decode(errors="replace")[:300])
+
+try:
+    status, text = call(f"https://wow.curseforge.com/api/projects/{m.group(1)}/upload-file",
+                        body, f"multipart/form-data; boundary={boundary}")
+    print("CurseForge upload OK:", status, text)
+except urllib.error.HTTPError as e:
+    print("CurseForge upload failed:", e.code, e.read().decode(errors="replace")[:500])
     sys.exit(1)

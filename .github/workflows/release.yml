@@ -2,7 +2,8 @@ name: Release
 
 # Runs when the addon changes on main. If the version in GrabbyHands.toc has
 # no release yet, it builds GrabbyHands.zip, makes the GitHub release and
-# uploads the same zip to CurseForge.
+# uploads the same zip to CurseForge. Changing .github/curseforge-retry
+# re-sends the current version to CurseForge without a new release.
 on:
   push:
     branches: [main]
@@ -11,6 +12,7 @@ on:
       - "CHANGELOG.md"
       - ".github/workflows/release.yml"
       - ".github/scripts/**"
+      - ".github/curseforge-retry"
   workflow_dispatch:
 
 permissions:
@@ -25,23 +27,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Read version
         id: ver
         run: |
           v=$(sed -n 's/^## Version:[[:space:]]*//p' GrabbyHands/GrabbyHands.toc | tr -d '\r[:space:]')
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          if gh release view "v$v" >/dev/null 2>&1; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "v$v is already released, nothing to do."
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          if gh release view "v$v" >/dev/null 2>&1; then echo "exists=true" >> "$GITHUB_OUTPUT"; else echo "exists=false" >> "$GITHUB_OUTPUT"; fi
+          if git diff --name-only HEAD~1 HEAD 2>/dev/null | grep -qx '.github/curseforge-retry'; then echo "retry=true" >> "$GITHUB_OUTPUT"; else echo "retry=false" >> "$GITHUB_OUTPUT"; fi
         env:
           GH_TOKEN: ${{ github.token }}
 
       - name: Build zip and notes
-        if: steps.ver.outputs.exists == 'false'
+        if: steps.ver.outputs.exists == 'false' || steps.ver.outputs.retry == 'true'
         run: |
           zip -rq GrabbyHands.zip GrabbyHands
           python3 .github/scripts/notes.py "${{ steps.ver.outputs.version }}" > notes.md
@@ -57,16 +57,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
       - name: CurseForge
-        if: steps.ver.outputs.exists == 'false'
-        run: python3 .github/scripts/curseforge.py "${{ steps.ver.outputs.version }}" GrabbyHands.zip notes.md
+        id: cf
+        if: steps.ver.outputs.exists == 'false' || steps.ver.outputs.retry == 'true'
+        run: |
+          set -o pipefail
+          python3 .github/scripts/curseforge.py "${{ steps.ver.outputs.version }}" GrabbyHands.zip notes.md 2>&1 | tee cf.log
         env:
           CF_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
 
-      - name: Note a CurseForge failure on the release
-        if: failure() && steps.ver.outputs.exists == 'false'
+      - name: Put the CurseForge result on the release
+        if: always() && (steps.ver.outputs.exists == 'false' || steps.ver.outputs.retry == 'true')
         run: |
-          gh release view "v${{ steps.ver.outputs.version }}" --json body -q .body > body.md || exit 0
-          printf '\n\n_The CurseForge upload for this version failed; see the Actions log._\n' >> body.md
-          gh release edit "v${{ steps.ver.outputs.version }}" --notes-file body.md
+          tag="v${{ steps.ver.outputs.version }}"
+          python3 .github/scripts/notes.py "${{ steps.ver.outputs.version }}" > body.md
+          if [ "${{ steps.cf.outcome }}" != "success" ]; then
+            { echo; echo; echo "_CurseForge upload failed:_"; echo; echo '```'; tail -n 8 cf.log 2>/dev/null; echo '```'; } >> body.md
+          fi
+          gh release edit "$tag" --notes-file body.md
         env:
           GH_TOKEN: ${{ github.token }}
