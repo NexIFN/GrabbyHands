@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.3.1
+- Now on CurseForge
+
 ## 2.3.0
 - Bigger logo and clearer title in the window's title bar
 - Brighter labels across the top so they're easier to read
