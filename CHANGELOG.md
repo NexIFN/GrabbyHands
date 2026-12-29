@@ -1,5 +1,8 @@
 # Changelog
 
+## 2.5.1
+- The minimap button now has the same round gold ring as other addons' buttons
+
 ## 2.5.0
 - New Lockboxes window: one button picks the lock on the next box in your bags, then opens it
 - Set a key for it under Key Bindings > AddOns > Grabby Hands, and it works even with the window closed
