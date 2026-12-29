@@ -12,6 +12,9 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 - **Counts only what you actually loot.** Items left behind because your bags are full aren't counted, and reopening the same mob's pockets doesn't count twice.
 - **Junkbox contents.** Opening a junkbox or lockbox you pickpocketed adds what's inside, with its own coin and box count.
 - **Session and all-time totals.** See just this play session with gold per hour, or everything since your last reset. Show pockets, box contents or both.
+- **Timers on picked mobs.** A countdown on the nameplate of every mob you've picked, until its pockets refill. Turn on enemy nameplates (V) to see them.
+- **Success rate.** How often your picks had loot, overall and for each kind of mob, and which mobs have no pockets.
+- **Rare loot alert.** A sound and an on-screen message when you pick something green or better, or worth more than an amount you set.
 - **Lockboxes window.** One button (or a key you bind) picks the lock on the next lockbox in your bags, then opens it. A small button appears when you have boxes. Steps aside if Gilded Ledger is installed.
 - **Tracks in the background.** It records every pickpocket from the moment you log in, whether the window is open or not.
 - **Vendor and auction prices.** Each item shows its stack value, with vendor and auction totals at the top.
@@ -40,6 +43,8 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 | `/gh` | Open or close the window |
 | `/gh reset` | Clear the list (asks first) |
 | `/gh pl` | Open the Lockboxes window |
+| `/gh marks 12` | Minutes until a picked mob's pockets refill (`/gh marks off` hides the timers) |
+| `/gh alert green` | Alert on green or better (`blue`, `purple` or `off`); `/gh alert value 50s` alerts on anything worth that much; `/gh alert sound off` |
 | `/gh newsession` | Start a new session (one also starts each time you log in) |
 | `/gh report` | Open a copy window with what Grabby Hands saw, to paste if something looks wrong |
 | `/gh print` | List items and totals in chat |

@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.0
+- Timers on mobs you've picked: a countdown on their nameplate until their pockets refill (10 minutes, change it with /gh marks 12)
+- Works in dungeons too, where the timer stays on the mob's nameplate while it's showing
+- Success rate: see how often your picks had loot, and hover the stats line for each kind of mob
+- Mobs with no pockets to pick are noted so you know which ones to skip
+- Rare loot alert: a sound and a message on screen when you pick something green or better (/gh alert)
+- You can also alert on anything worth more than an amount you choose, like /gh alert value 50s
+- Fixed two picks in a row only counting once
+- If Gilded Ledger's pick marks are on, Grabby Hands leaves the timers to it
+
 ## 2.5.1
 - The minimap button now has the same round gold ring as other addons' buttons
 

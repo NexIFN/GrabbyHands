@@ -104,7 +104,7 @@ end
 ---------------------------------------------------------------------------
 -- Schema 2: all-time list (db.data) and this play session (db.session) have
 -- the same shape. Each has pickpocketed items plus what came out of junkboxes.
-local SCHEMA = 2
+local SCHEMA = 3
 local RECENT_SECS = 10 * 60  -- remember picked mobs across /reload this long
 
 local function NewBox()
@@ -112,7 +112,8 @@ local function NewBox()
 end
 
 local function NewData()
-    return { items = {}, picks = 0, money = 0, since = time(), box = NewBox() }
+    return { items = {}, picks = 0, money = 0, since = time(), box = NewBox(),
+        tries = { casts = 0, loot = 0, empty = 0, nopockets = 0 }, mobs = {} }
 end
 
 local function FixData(d)
@@ -122,6 +123,9 @@ local function FixData(d)
     d.money = d.money or 0
     d.since = d.since or time()
     if type(d.box) ~= "table" then d.box = NewBox() end
+    if type(d.tries) ~= "table" then d.tries = {} end
+    for _, k in ipairs({ "casts", "loot", "empty", "nopockets" }) do d.tries[k] = d.tries[k] or 0 end
+    if type(d.mobs) ~= "table" then d.mobs = {} end
     d.box.items = d.box.items or {}
     d.box.money = d.box.money or 0
     d.box.opened = d.box.opened or 0
@@ -136,6 +140,8 @@ local MIGRATIONS = {
         db.recent = {}
         db.errors = {}
     end,
+    -- 2 -> 3: pick success counts (filled in by FixData), mob timers and loot alerts settings
+    [3] = function() end,
 }
 
 local function InitDB()
@@ -160,6 +166,8 @@ local function InitDB()
     db.prices = db.prices or {}
     db.recent = db.recent or {}
     db.errors = db.errors or {}
+    db.marks = db.marks or { on = true, refill = 10 }
+    db.alerts = db.alerts or { quality = 2, value = 0, sound = true }
     db.lockbox = db.lockbox or {}
     db.lockbox.learned = db.lockbox.learned or {}
     db.lockbox.skill = db.lockbox.skill or {}
@@ -176,6 +184,7 @@ local Refresh -- forward
 local ResetPriceMemory -- forward
 local ShowReport -- forward
 local Lockbox = {} -- filled in by the Lockboxes section
+local Marks, Alerts = {}, {} -- filled in by the Pick marks and Rare loot alert sections
 
 local function ResetList()
     db.data = NewData()
@@ -213,6 +222,10 @@ local function AddItem(kind, p)
         e.quality = p.quality or e.quality
         e.last = time()
     end)
+    if Alerts.Check then
+        local ok, err = pcall(Alerts.Check, kind, p)
+        if not ok then AddError("loot alert: " .. tostring(err)) end
+    end
 end
 
 ---------------------------------------------------------------------------
@@ -361,6 +374,10 @@ local function RecordLoot()
 
     local n = Safe(GetNumLootItems) or 0
     Log((kind == "pocket" and "pickpocket" or "junkbox") .. " loot: " .. why .. ", " .. n .. " slot(s)")
+    if kind == "pocket" and Marks.OnPocketLoot then
+        local ok, err = pcall(Marks.OnPocketLoot, n)
+        if not ok then AddError("pick count: " .. tostring(err)) end
+    end
     local moneyType = (Enum and Enum.LootSlotType and Enum.LootSlotType.Money) or 2
     for slot = 1, n do
         local slotType = Safe(GetLootSlotType, slot)
@@ -992,6 +1009,49 @@ local function BuildWindow()
     frame.stats:SetPoint("TOPRIGHT", -10, -114)
     frame.stats:SetJustifyH("LEFT")
 
+    -- hover the stats line: how often each kind of mob had something in its pockets
+    local statsHover = CreateFrame("Frame", nil, frame)
+    statsHover:SetPoint("TOPLEFT", frame.stats, "TOPLEFT", 0, 3)
+    statsHover:SetPoint("BOTTOMRIGHT", frame.stats, "BOTTOMRIGHT", 0, -3)
+    statsHover:EnableMouse(true)
+    SafeScript(statsHover, "OnEnter", function(self)
+        local d = ScopeData()
+        GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+        GameTooltip:SetText("Pick Pocket results", ACCENT[1], ACCENT[2], ACCENT[3])
+        local t = d.tries
+        if t.casts == 0 and t.nopockets == 0 then
+            GameTooltip:AddLine("No picks counted yet.", 1, 1, 1)
+        else
+            GameTooltip:AddDoubleLine("Had loot", ("%d of %d (%d%%)"):format(t.loot, t.casts,
+                t.casts > 0 and math.floor(t.loot * 100 / t.casts + 0.5) or 0), 0.8, 0.8, 0.8, 1, 1, 1)
+            GameTooltip:AddDoubleLine("Empty pockets", t.empty, 0.8, 0.8, 0.8, 1, 1, 1)
+            GameTooltip:AddDoubleLine("No pockets to pick", t.nopockets, 0.8, 0.8, 0.8, 1, 1, 1)
+            local mobs = {}
+            for name, m in pairs(d.mobs) do mobs[#mobs + 1] = { name = name, m = m } end
+            table.sort(mobs, function(a, b)
+                if a.m.casts ~= b.m.casts then return a.m.casts > b.m.casts end
+                return a.name < b.name
+            end)
+            if #mobs > 0 then
+                GameTooltip:AddLine(" ")
+                GameTooltip:AddDoubleLine("Mob", "had loot", MUTED[1], MUTED[2], MUTED[3], MUTED[1], MUTED[2], MUTED[3])
+            end
+            for i = 1, math.min(15, #mobs) do
+                local x = mobs[i]
+                local right
+                if x.m.casts > 0 then
+                    right = ("%d of %d (%d%%)"):format(x.m.loot, x.m.casts, math.floor(x.m.loot * 100 / x.m.casts + 0.5))
+                else
+                    right = "no pockets"
+                end
+                GameTooltip:AddDoubleLine(x.name, right, 1, 1, 1, 1, 1, 1)
+            end
+            if #mobs > 15 then GameTooltip:AddLine(("and %d more"):format(#mobs - 15), MUTED[1], MUTED[2], MUTED[3]) end
+        end
+        GameTooltip:Show()
+    end)
+    SafeScript(statsHover, "OnLeave", function() GameTooltip:Hide() end)
+
     -- Column labels ----------------------------------------------------
     local COL_AH, COL_VENDOR, COL_QTY = -16, -84, -152
     local function ColLabel(text, x, justify)
@@ -1219,7 +1279,12 @@ Refresh = function()
     frame.ahCard.label:SetText(ahLabel)
     frame.ahCard.value:SetText(Coin(ahTotal))
     local parts = {}
-    if src ~= "boxes" then parts[#parts + 1] = "|cffffffff" .. data.picks .. "|r picks" end
+    if src ~= "boxes" then
+        parts[#parts + 1] = "|cffffffff" .. data.picks .. "|r picks"
+        if data.tries.casts > 0 then
+            parts[#parts + 1] = "|cffffffff" .. math.floor(data.tries.loot * 100 / data.tries.casts + 0.5) .. "%|r had loot"
+        end
+    end
     if src ~= "pockets" then parts[#parts + 1] = "|cffffffff" .. data.box.opened .. "|r boxes" end
     parts[#parts + 1] = "|cffffffff" .. total .. "|r items"
     parts[#parts + 1] = Coin(coin) .. " coin"
@@ -1907,6 +1972,333 @@ do
 end
 
 ---------------------------------------------------------------------------
+-- Pick marks: a timer on the nameplate of every mob you've picked, counting
+-- down to when its pockets refill. Addons can only draw over a mob on its
+-- nameplate, so enemy nameplates must be on. In the open world a mark stays
+-- with the mob by its ID; inside dungeons the game hides which mob is which,
+-- so there the mark sits on the nameplate and lasts while it stays up.
+-- Also counts every Pick Pocket: with loot, empty, or no pockets at all.
+---------------------------------------------------------------------------
+do
+    local picked, plates = {}, {}           -- guid -> GetTime() of the pick; nameplate -> { t, guid }
+    local own = setmetatable({}, { __mode = "k" })  -- our badge per nameplate (nothing stored on the game's frames)
+    local sent = { name = nil, t = 0, done = true }
+    local pend                               -- a successful cast waiting to see whether a loot window opens
+
+    local function plain(v) if v == nil or IsSecret(v) then return nil end return v end
+    local function call(fn, ...) if not fn then return nil end local ok, a = pcall(fn, ...); if ok then return plain(a) end end
+    local function guidOf(unit) local g = call(UnitGUID, unit); return type(g) == "string" and g or nil end
+    local function plateOf(unit)
+        local NP = rawget(_G, "C_NamePlate")
+        if not (NP and NP.GetNamePlateForUnit) then return nil end
+        local ok, p = pcall(NP.GetNamePlateForUnit, unit)
+        return ok and p or nil
+    end
+    local function refill() return math.max(1, tonumber(db.marks.refill) or 10) * 60 end
+
+    -- Gilded Ledger draws the same marks: let it, so a mob doesn't get two
+    function Marks.Deferred()
+        local GLns = rawget(_G, "GildedLedger")
+        return type(GLns) == "table" and GLns.PickMarks ~= nil and type(GLns.settings) == "table"
+            and GLns.settings.pickMarks ~= false or false
+    end
+    local function drawing() return db.marks.on ~= false and not Marks.Deferred() end
+
+    -- the unit you meant: the cast's target name matched against mouseover, target and soft target
+    local function intended()
+        local first
+        for _, u in ipairs({ "mouseover", "target", "softenemy" }) do
+            local n = call(UnitName, u)
+            if n or plateOf(u) then
+                if sent.name and n == sent.name then return u, n end
+                if not first then first = u end
+            end
+        end
+        return first, first and call(UnitName, first)
+    end
+
+    function Marks.When(unit)
+        local g = guidOf(unit)
+        if g and picked[g] then return picked[g] end
+        local p = plateOf(unit)
+        local e = p and plates[p]
+        if e and (not e.guid or e.guid == g) then return e.t end
+    end
+
+    local function badge(plate)
+        local b = own[plate]
+        if b then return b end
+        b = CreateFrame("Frame", nil, plate)
+        b:SetSize(16, 16)
+        b:SetFrameLevel(((plate.GetFrameLevel and plate:GetFrameLevel()) or 1) + 31)
+        b.icon = b:CreateTexture(nil, "OVERLAY")
+        b.icon:SetAllPoints()
+        b.icon:SetTexture("Interface\\RaidFrame\\ReadyCheck-Ready")
+        b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+        b.text:SetPoint("RIGHT", b, "LEFT", -2, 0)
+        local font = b.text.GetFont and b.text:GetFont()
+        if font then b.text:SetFont(font, 10, "OUTLINE") end
+        b:Hide()
+        own[plate] = b
+        return b
+    end
+
+    local function place(b, plate)
+        b:ClearAllPoints()
+        local uf = plate.UnitFrame
+        local bar = type(uf) == "table" and (uf.healthBar or uf.HealthBar) or nil
+        if not (type(bar) == "table" and pcall(b.SetPoint, b, "RIGHT", bar, "LEFT", -4, 0)) then
+            b:SetPoint("CENTER", plate, "CENTER", -70, 0)
+        end
+    end
+
+    local function fmt(s)
+        s = math.max(0, math.floor(s))
+        return ("%d:%02d"):format(math.floor(s / 60), s % 60)
+    end
+
+    function Marks.Left(unit)
+        local when = Marks.When(unit)
+        if not when then return nil end
+        local left = refill() - (GetTime() - when)
+        return left > 0 and left or nil
+    end
+
+    function Marks.UpdateUnit(unit)
+        local plate = plateOf(unit)
+        if not plate then return end
+        local left = drawing() and Marks.Left(unit)
+        if left and call(UnitIsDead, unit) then left = nil end
+        if not left then
+            if own[plate] then own[plate]:Hide() end
+            return
+        end
+        local b = badge(plate)
+        place(b, plate)
+        b.text:SetText(fmt(left))
+        -- green while fresh, gold in the last minute
+        if left <= 60 then b.text:SetTextColor(ACCENT[1], ACCENT[2], ACCENT[3]) else b.text:SetTextColor(0.55, 0.95, 0.55) end
+        b:Show()
+    end
+
+    function Marks.UpdateAll()
+        if not next(picked) and not next(plates) then
+            for _, b in pairs(own) do b:Hide() end
+            return
+        end
+        local NP = rawget(_G, "C_NamePlate")
+        for _, plate in ipairs(NP and NP.GetNamePlates and NP.GetNamePlates() or {}) do
+            local unit = plate.namePlateUnitToken or (type(plate.UnitFrame) == "table" and plate.UnitFrame.unit)
+            if unit then Marks.UpdateUnit(unit) elseif own[plate] then own[plate]:Hide() end
+        end
+    end
+
+    function Marks.Remember(unit, when)
+        when = when or GetTime()
+        local g = guidOf(unit)
+        if g then picked[g] = when end
+        local p = plateOf(unit)
+        if p then plates[p] = { t = when, guid = g } end
+        Marks.UpdateUnit(unit)
+    end
+
+    function Marks.Counts()
+        local n, m = 0, 0
+        for _ in pairs(picked) do n = n + 1 end
+        for _ in pairs(plates) do m = m + 1 end
+        return n, m
+    end
+
+    -- ---------------------------------------------------------------- counting picks
+    -- outcome: "loot" (a loot window with something in it), "empty" (nothing), "nopockets"
+    local function count(name, outcome)
+        name = name or "Unknown"
+        BothData(function(d)
+            local t = d.tries
+            local m = d.mobs[name]
+            if not m then m = { casts = 0, loot = 0, empty = 0, nopockets = 0 }; d.mobs[name] = m end
+            if outcome == "nopockets" then
+                t.nopockets = t.nopockets + 1
+                m.nopockets = m.nopockets + 1
+            else
+                t.casts = t.casts + 1
+                m.casts = m.casts + 1
+                t[outcome] = t[outcome] + 1
+                m[outcome] = m[outcome] + 1
+            end
+        end)
+        Log("  " .. name .. ": " .. (outcome == "loot" and "had loot" or outcome == "empty" and "empty pockets" or "no pockets"))
+        if Refresh then Refresh() end
+    end
+
+    local function settle()
+        if not pend or pend.done then return end
+        pend.done = true
+        count(pend.name, "empty")
+    end
+
+    -- called by the loot tracker when a pickpocket loot window opens (n = items and coin in it)
+    function Marks.OnPocketLoot(n)
+        local name
+        if pend and not pend.done and GetTime() - pend.t < 3 then
+            pend.done = true
+            name = pend.name
+        else
+            -- no cast event seen (the stealth check caught it): count it from your target
+            local u, nm = intended()
+            name = nm
+            if u and drawing() then Marks.Remember(u) end
+        end
+        count(name, n > 0 and "loot" or "empty")
+    end
+
+    local function picksucceeded()
+        if sent.done or GetTime() - sent.t > 4 then return end
+        sent.done = true
+        local u, n = intended()
+        u = u or sent.unit
+        n = n or sent.name
+        if u then Marks.Remember(u)
+        elseif sent.plate then plates[sent.plate] = { t = GetTime() } end
+        -- a quick second pick: the first one's loot window would have opened by now, so it was empty
+        settle()
+        pend = { name = n, t = GetTime(), done = false }
+        local mine = pend
+        C_Timer.After(2.5, Guard(function() if pend == mine then settle() end end))
+    end
+
+    local function errorName(message)
+        for _, g in ipairs({ "ERR_ALREADY_PICKPOCKETED", "SPELL_FAILED_TARGET_NO_POCKETS" }) do
+            if rawget(_G, g) and rawget(_G, g) == message then return g end
+        end
+        if type(message) == "string" then
+            if message:find("already had its pockets picked", 1, true) then return "ERR_ALREADY_PICKPOCKETED" end
+            if message:lower():find("no pockets", 1, true) then return "SPELL_FAILED_TARGET_NO_POCKETS" end
+        end
+    end
+
+    local mv = CreateFrame("Frame", nil, UIParent)
+    for _, e in ipairs({ "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED", "UI_ERROR_MESSAGE",
+        "NAME_PLATE_UNIT_ADDED", "NAME_PLATE_UNIT_REMOVED" }) do
+        mv:RegisterEvent(e)
+    end
+    SafeScript(mv, "OnEvent", function(_, event, a1, a2, a3, a4)
+        if not db then return end
+        if event == "UNIT_SPELLCAST_SENT" then
+            if a1 ~= "player" or not IsPickPocketSpell(a4) then return end
+            sent.name, sent.t, sent.done = plain(a2), GetTime(), false
+            sent.unit = intended()
+            sent.plate = sent.unit and plateOf(sent.unit)
+        elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+            if a1 == "player" and IsPickPocketSpell(a3) then picksucceeded() end
+        elseif event == "UI_ERROR_MESSAGE" then
+            if GetTime() - sent.t > 3 then return end
+            local which = errorName(plain(a2))
+            if not which then return end
+            sent.done = true
+            if pend and not pend.done then pend.done = true end -- the game said why: not an empty pick
+            local u, n = intended()
+            if which == "ERR_ALREADY_PICKPOCKETED" then
+                -- picked before (by you, or before you got there): time it from now
+                if u and not Marks.When(u) and drawing() then Marks.Remember(u) end
+            else
+                count(n or sent.name, "nopockets")
+            end
+        elseif event == "NAME_PLATE_UNIT_ADDED" then
+            Marks.UpdateUnit(a1)
+        elseif event == "NAME_PLATE_UNIT_REMOVED" then
+            local p = plateOf(a1)
+            if not p then return end
+            if own[p] then own[p]:Hide() end
+            plates[p] = nil -- the game reuses nameplates: a mark kept only on the plate goes with it
+        end
+    end)
+
+    -- the countdowns tick; forget picks long refilled
+    local t, prune = 0, 0
+    SafeScript(mv, "OnUpdate", function(_, e)
+        t = t + e
+        if t < 0.5 then return end
+        prune = prune + t
+        t = 0
+        if not db then return end
+        Marks.UpdateAll()
+        if prune > 60 then
+            prune = 0
+            local now = GetTime()
+            for g, w in pairs(picked) do if now - w > refill() + 300 then picked[g] = nil end end
+        end
+    end)
+end
+
+---------------------------------------------------------------------------
+-- Rare loot alert: a sound and a message on screen when you pick (or open
+-- from a box) something green or better, or worth more than you set.
+---------------------------------------------------------------------------
+do
+    local NAMES = { off = 99, green = 2, uncommon = 2, blue = 3, rare = 3, purple = 4, epic = 4 }
+    local LABEL = { [2] = "green", [3] = "blue", [4] = "purple", [99] = "off" }
+
+    function Alerts.Describe()
+        local a = db.alerts
+        local parts = { "quality " .. (LABEL[a.quality] or tostring(a.quality)) }
+        parts[#parts + 1] = "value " .. ((a.value or 0) > 0 and CoinText(a.value) or "off")
+        parts[#parts + 1] = "sound " .. (a.sound ~= false and "on" or "off")
+        return table.concat(parts, ", ")
+    end
+
+    -- "1g50s", "75s", "2g", "30c" -> copper
+    function Alerts.ParseMoney(s)
+        if type(s) ~= "string" then return nil end
+        s = s:lower():gsub("%s", "")
+        if s == "" then return nil end
+        local total, matched = 0, false
+        for n, unit in s:gmatch("(%d+)([gsc])") do
+            matched = true
+            total = total + tonumber(n) * (unit == "g" and 10000 or unit == "s" and 100 or 1)
+        end
+        if not matched and s:match("^%d+$") then return tonumber(s) * 10000 end -- plain number = gold
+        return matched and total or nil
+    end
+
+    function Alerts.SetQuality(word)
+        local q = NAMES[word]
+        if not q then return false end
+        db.alerts.quality = q
+        return true
+    end
+
+    function Alerts.Check(kind, p)
+        local a = db.alerts
+        local q = tonumber(p.quality) or 1
+        local worth
+        local e = { link = p.link, name = p.name, count = p.qty }
+        local unit = AHPrice and AHPrice(e) or nil
+        unit = unit or (VendorPrice and VendorPrice(e)) or 0
+        worth = unit * (p.qty or 1)
+        local byQuality = q >= (a.quality or 2)
+        local byValue = (a.value or 0) > 0 and worth >= a.value
+        if not (byQuality or byValue) then return end
+        local what = p.link or p.name
+        local msg = ("Grabby Hands: %s%s%s"):format(what, (p.qty or 1) > 1 and (" x" .. p.qty) or "",
+            worth > 0 and ("  (" .. CoinText(worth) .. ")") or "")
+        if kind == "box" then msg = msg .. "  from a box" end
+        local shown = false
+        if RaidNotice_AddMessage and RaidWarningFrame and ChatTypeInfo and ChatTypeInfo.RAID_WARNING then
+            shown = pcall(RaidNotice_AddMessage, RaidWarningFrame, msg, ChatTypeInfo.RAID_WARNING)
+        end
+        if not shown and UIErrorsFrame and UIErrorsFrame.AddMessage then
+            pcall(UIErrorsFrame.AddMessage, UIErrorsFrame, msg, ACCENT[1], ACCENT[2], ACCENT[3])
+        end
+        if a.sound ~= false and PlaySound then
+            local kit = SOUNDKIT and (SOUNDKIT.RAID_WARNING or SOUNDKIT.READY_CHECK)
+            pcall(PlaySound, kit or 8959, "Master")
+        end
+        Log("  alert: " .. tostring(p.name))
+    end
+end
+
+---------------------------------------------------------------------------
 -- Minimap button (the logo). Click to open, drag to move around the map.
 ---------------------------------------------------------------------------
 local minimapBtn
@@ -2018,6 +2410,12 @@ local function ReportText()
     add("Data version ", tostring(db.schema), "  |  TSM ", TSMLoaded() and "yes" or "no",
         "  |  Auctionator ", (Auctionator and "yes" or "no"), "  |  auction source ", db.tsmAH or DEFAULT_TSM_AH)
     add("Showing ", db.view.scope, " / ", db.view.src, "  |  sort ", db.sort)
+    local byId, byPlate = Marks.Counts()
+    add("Mob timers: ", db.marks.on ~= false and "on" or "off", Marks.Deferred() and " (Gilded Ledger draws them)" or "",
+        ", refill ", db.marks.refill or 10, " min, marked now ", byId, " by ID + ", byPlate, " on nameplates",
+        "  |  Loot alert: ", Alerts.Describe())
+    local t = db.data.tries
+    add("Picks: ", t.casts, " cast, ", t.loot, " with loot, ", t.empty, " empty, ", t.nopockets, " no pockets")
     add("Lockboxes: ", Lockbox.Deferred() and "using Gilded Ledger's window" or ("mode " .. Lockbox.Mode()),
         "  |  Pick Lock ", Lockbox.CanPick() and "yes" or "no", "  |  Lockpicking ", tostring(Lockbox.Skill()))
     for _, pair in ipairs({ { "All time", db.data }, { "Session", db.session } }) do
@@ -2185,10 +2583,33 @@ SlashCmdList["GRABBYHANDS"] = Guard(function(msg)
         print("|cff88ccffGrabby Hands:|r minimap button " .. (db.minimap.hide and "hidden" or "shown"))
     elseif msg == "lockbox" or msg == "lockboxes" or msg == "pl" then
         Lockbox.Toggle()
+    elseif msg == "marks" or (cmd and cmd:lower() == "marks") then
+        local a = (arg or ""):lower()
+        if a == "on" or a == "off" then
+            db.marks.on = (a == "on")
+        elseif tonumber(a) and tonumber(a) >= 1 and tonumber(a) <= 60 then
+            db.marks.refill = math.floor(tonumber(a))
+        elseif msg == "marks" then
+            db.marks.on = db.marks.on == false
+        end
+        print(("|cff88ccffGrabby Hands:|r mob timers %s, pockets refill after %d min%s"):format(
+            db.marks.on ~= false and "on" or "off", db.marks.refill or 10,
+            Marks.Deferred() and " (Gilded Ledger's marks are on, so it draws them)" or ""))
+    elseif msg == "alert" or (cmd and cmd:lower() == "alert") then
+        local a = (arg or ""):lower()
+        local what, val = a:match("^(%S+)%s*(.*)$")
+        if what == "value" then
+            db.alerts.value = (val == "off" or val == "0") and 0 or (Alerts.ParseMoney(val) or db.alerts.value)
+        elseif what == "sound" then
+            db.alerts.sound = val ~= "off"
+        elseif what and not Alerts.SetQuality(what) then
+            print("|cff88ccffGrabby Hands:|r /gh alert green|blue|purple|off   /gh alert value 1g50s|off   /gh alert sound on|off")
+        end
+        print("|cff88ccffGrabby Hands:|r loot alert: " .. Alerts.Describe())
     elseif msg == "scan" then
         StartScan()
     elseif msg == "help" then
-        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh newsession   /gh pl  lockboxes   /gh print  list in chat   /gh scan  AH prices   /gh report   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
+        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh newsession   /gh pl  lockboxes   /gh marks on|off|<minutes>   /gh alert green|blue|purple|off|value 1g   /gh print  list in chat   /gh scan  AH prices   /gh report   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
     else
         Toggle()
     end
