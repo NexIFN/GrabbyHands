@@ -6,7 +6,6 @@ release still goes out.
 """
 import json, os, re, sys, urllib.request, uuid
 
-GAME_VERSION_FOREVER = 88568  # CurseForge's "WoW: Forever" game version
 
 version, zip_path, notes_path = sys.argv[1:4]
 token = os.environ.get("CF_API_TOKEN", "").strip()
@@ -20,7 +19,7 @@ metadata = {
     "changelog": open(notes_path, encoding="utf-8").read(),
     "changelogType": "markdown",
     "displayName": "Grabby Hands " + version,
-    "gameVersions": [GAME_VERSION_FOREVER],
+    "gameVersions": [],
     "releaseType": "release",
 }
 boundary = uuid.uuid4().hex
@@ -42,16 +41,44 @@ def call(url, data=None, ctype=None):
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.status, r.read().decode(errors="replace")
 
-# Check the token and the game version first, so a failure says why.
+# Find WoW Forever's game version on CurseForge (the client is 1.60.x).
+def pick_version():
+    _, vt = call("https://wow.curseforge.com/api/game/version-types")
+    types = json.loads(vt)
+    _, vs = call("https://wow.curseforge.com/api/game/versions")
+    versions = json.loads(vs)
+    tname = {t.get("id"): t.get("name") for t in types}
+    print("Version types:", "; ".join(f'{t.get("id")}={t.get("name")}' for t in types))
+    cands = [v for v in versions if "forever" in str(tname.get(v.get("gameVersionTypeID"), "")).lower()
+             or "forever" in str(v.get("name", "")).lower()]
+    if not cands:
+        cands = [v for v in versions if str(v.get("name", "")).startswith("1.60")]
+    for v in cands:
+        print("Candidate:", v.get("id"), v.get("name"), "type", v.get("gameVersionTypeID"), tname.get(v.get("gameVersionTypeID")))
+    if not cands:
+        return None
+    def key(v):
+        return [int(x) if x.isdigit() else 0 for x in re.split(r"[.]", str(v.get("name", "0")))]
+    return max(cands, key=key)
+
 try:
-    _, versions = call("https://wow.curseforge.com/api/game/versions")
-    found = [v for v in json.loads(versions) if v.get("id") == GAME_VERSION_FOREVER]
-    print("Token OK. Game version", GAME_VERSION_FOREVER, "=", found[0].get("name") if found else "NOT FOUND")
-    if not found:
-        forever = [f'{v.get("id")} {v.get("name")}' for v in json.loads(versions) if "orever" in str(v.get("name"))]
-        print("Versions named Forever:", forever or "none")
+    chosen = pick_version()
 except urllib.error.HTTPError as e:
     print("Token check failed:", e.code, e.read().decode(errors="replace")[:300])
+    sys.exit(1)
+if not chosen:
+    print("No WoW Forever game version found on CurseForge.")
+    sys.exit(1)
+print("Using game version", chosen.get("id"), chosen.get("name"))
+metadata["gameVersions"] = [chosen.get("id")]
+body = b"".join([
+    f"--{boundary}\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n".encode(),
+    json.dumps(metadata).encode(), b"\r\n",
+    f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"GrabbyHands.zip\"\r\n"
+    "Content-Type: application/zip\r\n\r\n".encode(),
+    open(zip_path, "rb").read(), b"\r\n",
+    f"--{boundary}--\r\n".encode(),
+])
 
 try:
     status, text = call(f"https://wow.curseforge.com/api/projects/{m.group(1)}/upload-file",
