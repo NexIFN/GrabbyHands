@@ -1,4 +1,4 @@
-version 2.5.0  outcome success  2026-12-29T20:09:40Z
+version 2.5.1  outcome success  2026-12-29T23:44:37Z
 Interface 16001 -> 1.60.1 | CurseForge Forever versions: ['1.60.1', '1.60.2']
 Using game version 17053 1.60.1
-CurseForge upload OK: 200 {"id":10717537}
+CurseForge upload OK: 200 {"id":10723227}
