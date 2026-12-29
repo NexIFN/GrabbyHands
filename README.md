@@ -49,3 +49,7 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 ## Changelog
 
 See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+Copyright © 2026 Flint. All rights reserved. You may download and use Grabby Hands in your own game; please don't redistribute or reuse its code without permission.
