@@ -1,6 +1,4 @@
-version 2.3.1  outcome success  2026-12-29T00:55:40Z
-Version types: 517=WoW Retail; 67408=WoW Classic; 73246=WoW Burning Crusade Classic; 73713=WoW Wrath of the Lich King Classic; 77522=WoW Cataclysm Classic; 79434=WoW Mists of Pandaria Classic; 81212=WoW Wrath Titan Reforged; 88568=WoW Forever
-Candidate: 17053 1.60.1 type 88568 WoW Forever
-Candidate: 17629 1.60.2 type 88568 WoW Forever
-Using game version 17629 1.60.2
-CurseForge upload OK: 200 {"id":10694522}
+version 2.4.0  outcome success  2026-12-29T01:08:22Z
+Interface 16001 -> 1.60.1 | CurseForge Forever versions: ['1.60.1', '1.60.2']
+Using game version 17053 1.60.1
+CurseForge upload OK: 200 {"id":10694694}
