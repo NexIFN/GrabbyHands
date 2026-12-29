@@ -10,6 +10,8 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 ## Features
 
 - **Counts only what you actually loot.** Items left behind because your bags are full aren't counted, and reopening the same mob's pockets doesn't count twice.
+- **Junkbox contents.** Opening a junkbox or lockbox you pickpocketed adds what's inside, with its own coin and box count.
+- **Session and all-time totals.** See just this play session with gold per hour, or everything since your last reset. Show pockets, box contents or both.
 - **Tracks in the background.** It records every pickpocket from the moment you log in, whether the window is open or not.
 - **Vendor and auction prices.** Each item shows its stack value, with vendor and auction totals at the top.
   - Prices come from TSM (VendorSell and DBMarket) when it's installed.
@@ -17,7 +19,7 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 - **Live prices.** While the window is open, prices refresh every second. A price that changes flashes green if it went up or red if it went down.
 - **Coin and pick count.** Shows how many pockets you've picked and how much coin you've taken.
 - **Compact window.** Resize it from the bottom-right corner, scale it with Ctrl + mouse wheel, and sort by most picked, A–Z or value.
-- **Minimap button.** Click it to open the list, drag it to move it, and hover over it for your totals.
+- **Minimap button and AddOns menu.** Click to open the list; hover for this session's and all-time totals. Drag the minimap button to move it.
 - **Reset any time.** Clear the list whenever you want. It asks first, and your saved prices are kept.
 
 ## Install
@@ -34,6 +36,8 @@ Grabby Hands keeps a list of everything you pickpocket and shows what it's worth
 |---|---|
 | `/gh` | Open or close the window |
 | `/gh reset` | Clear the list (asks first) |
+| `/gh newsession` | Start a new session (one also starts each time you log in) |
+| `/gh report` | Open a copy window with what Grabby Hands saw, to paste if something looks wrong |
 | `/gh print` | List items and totals in chat |
 | `/gh scan` | Look up AH prices for your list (auction house must be open) |
 | `/gh source DBMinBuyout` | Use a different TSM price for the Auction column (`/gh source` goes back to DBMarket) |

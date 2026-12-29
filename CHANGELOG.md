@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.4.0
+- Junkbox contents: what you get from opening a pickpocketed junkbox or lockbox is now tracked, with its own coin and count
+- Session totals: see just this play session, with gold per hour, or switch back to all time
+- Pockets / Boxes / Both toggle to choose what the list shows
+- Coin is now counted exactly: only gold you actually looted, never quest rewards or mail that arrive at the same moment
+- Reopening a mob's pockets right after a /reload no longer counts as a new pick
+- One part breaking can no longer stop the rest of the addon from working
+- New /gh report: a copy window to paste if something looks wrong
+- Grabby Hands is now in the game's AddOns menu by the minimap
+- Your saved list now carries a version number so future updates upgrade it safely
+
 ## 2.3.1
 - Now on CurseForge
 

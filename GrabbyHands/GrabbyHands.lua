@@ -64,11 +64,79 @@ local function ItemIDFromLink(link)
 end
 
 ---------------------------------------------------------------------------
+-- Log and error protection
+---------------------------------------------------------------------------
+-- Nothing here prints to chat. /gh report shows it in a copy window.
+local LOG, LOG_MAX = {}, 60
+local function Log(msg)
+    LOG[#LOG + 1] = date("%H:%M:%S") .. "  " .. tostring(msg)
+    if #LOG > LOG_MAX then table.remove(LOG, 1) end
+end
+
+local function AddError(err)
+    err = tostring(err)
+    Log("ERROR " .. err)
+    if not db then return end
+    db.errors = db.errors or {}
+    for _, e in ipairs(db.errors) do
+        if e.msg == err then e.n = (e.n or 1) + 1; e.t = time(); return end
+    end
+    table.insert(db.errors, { msg = err, t = time(), n = 1 })
+    while #db.errors > 20 do table.remove(db.errors, 1) end
+end
+
+-- Wraps a function so an error in it is noted for /gh report and never
+-- stops the rest of the addon.
+local function Guard(fn)
+    if not fn then return nil end
+    return function(...)
+        local ok, err = pcall(fn, ...)
+        if not ok then AddError(err) end
+    end
+end
+
+local function SafeScript(obj, name, fn)
+    obj:SetScript(name, Guard(fn))
+end
+
+---------------------------------------------------------------------------
 -- Saved data
 ---------------------------------------------------------------------------
-local function NewData()
-    return { items = {}, picks = 0, money = 0, since = time() }
+-- Schema 2: all-time list (db.data) and this play session (db.session) have
+-- the same shape. Each has pickpocketed items plus what came out of junkboxes.
+local SCHEMA = 2
+local RECENT_SECS = 10 * 60  -- remember picked mobs across /reload this long
+
+local function NewBox()
+    return { items = {}, money = 0, opened = 0 }
 end
+
+local function NewData()
+    return { items = {}, picks = 0, money = 0, since = time(), box = NewBox() }
+end
+
+local function FixData(d)
+    if type(d) ~= "table" then return NewData() end
+    d.items = d.items or {}
+    d.picks = d.picks or 0
+    d.money = d.money or 0
+    d.since = d.since or time()
+    if type(d.box) ~= "table" then d.box = NewBox() end
+    d.box.items = d.box.items or {}
+    d.box.money = d.box.money or 0
+    d.box.opened = d.box.opened or 0
+    return d
+end
+
+local MIGRATIONS = {
+    -- 1 -> 2: junkbox contents, sessions, reload memory, error list
+    [2] = function()
+        db.data = FixData(db.data)
+        db.session = NewData()
+        db.recent = {}
+        db.errors = {}
+    end,
+}
 
 local function InitDB()
     if GrabbyHandsDB == nil and type(StickyFingersDB) == "table" then
@@ -77,38 +145,84 @@ local function InitDB()
     StickyFingersDB = nil
     GrabbyHandsDB = GrabbyHandsDB or {}
     db = GrabbyHandsDB
-    if type(db.data) ~= "table" then db.data = NewData() end
-    db.data.items = db.data.items or {}
-    db.data.picks = db.data.picks or 0
-    db.data.money = db.data.money or 0
-    db.data.since = db.data.since or time()
+    local from = db.schema or 1
+    for v = from + 1, SCHEMA do
+        if MIGRATIONS[v] then
+            local ok, err = pcall(MIGRATIONS[v])
+            if not ok then AddError("upgrade to data version " .. v .. ": " .. tostring(err)) end
+        end
+    end
+    db.schema = SCHEMA
+    db.data = FixData(db.data)
+    db.session = FixData(db.session)
     db.sort = db.sort or "count"
     db.minimap = db.minimap or {}
     db.prices = db.prices or {}
+    db.recent = db.recent or {}
+    db.errors = db.errors or {}
+    db.view = db.view or {}
+    db.view.scope = db.view.scope or "all"
+    db.view.src = db.view.src or "pockets"
+    local now = time()
+    for g, t in pairs(db.recent) do
+        if now - t > RECENT_SECS then db.recent[g] = nil end
+    end
 end
 
 local Refresh -- forward
 local ResetPriceMemory -- forward
-local countedGUIDs = {}  -- mobs already counted as a picked pocket this session
+local ShowReport -- forward
 
 local function ResetList()
     db.data = NewData()
-    wipe(countedGUIDs)
+    db.session = NewData()
+    wipe(db.recent)
     if ResetPriceMemory then ResetPriceMemory() end
+    Log("list reset")
     print("|cff88ccffGrabby Hands:|r pickpocket list cleared.")
     if Refresh then Refresh() end
+end
+
+local function NewSession()
+    db.session = NewData()
+    Log("new session")
+    if Refresh then Refresh() end
+end
+
+-- Adds to both the all-time list and this session.
+local function BothData(fn)
+    fn(db.data)
+    fn(db.session)
+end
+
+local function AddItem(kind, p)
+    BothData(function(d)
+        local list = (kind == "box") and d.box.items or d.items
+        local e = list[p.key]
+        if not e then
+            e = { name = p.name, count = 0, quality = p.quality }
+            list[p.key] = e
+        end
+        e.count = e.count + p.qty
+        e.link = p.link or e.link
+        e.icon = p.icon or e.icon
+        e.quality = p.quality or e.quality
+        e.last = time()
+    end)
 end
 
 ---------------------------------------------------------------------------
 -- Detection
 ---------------------------------------------------------------------------
--- A loot window counts as pickpocket loot when either:
+-- A loot window is pickpocket loot when either:
 --  1. you cast Pick Pocket within the last few seconds, or
 --  2. you are stealthed and your target is alive and hostile
 --     (you can only open a living mob's loot by picking its pocket).
+-- It is junkbox loot when the thing being looted is an item you have
+-- pickpocketed before, or any lockbox or junkbox.
 local pendingUntil = 0
-local lootHandled = false
-local moneyWatchUntil, lastMoney = 0, 0
+local lootKind            -- "pocket", "box" or nil
+local lastMoney = 0
 
 local function IsPickPocketSpell(spellID)
     if spellID == nil or IsSecret(spellID) then return false end
@@ -127,19 +241,75 @@ end
 
 local function IsPickPocketLoot()
     if IsFishingLoot and Safe(IsFishingLoot) then return false end
-    if GetTime() <= pendingUntil then return true, "cast" end
+    if GetTime() <= pendingUntil then return true, "Pick Pocket cast" end
     local stealthed = IsStealthed and Safe(IsStealthed)
-    if stealthed == true and LivingHostileTarget() then return true, "stealth+living target" end
+    if stealthed == true and LivingHostileTarget() then return true, "stealthed, living target" end
+    return false
+end
+
+-- Which bag item is being opened? Asked of the loot source first; the last
+-- item you used from your bags is the fallback.
+local lastUsed = { id = nil, t = 0 }
+
+local function NoteUsedItem(id)
+    if type(id) == "number" and not IsSecret(id) then lastUsed.id, lastUsed.t = id, GetTime() end
+end
+
+local function NoteUsedBagSlot(bag, slot)
+    local id
+    if C_Container and C_Container.GetContainerItemID then id = Safe(C_Container.GetContainerItemID, bag, slot) end
+    if not id and GetContainerItemID then id = Safe(GetContainerItemID, bag, slot) end
+    NoteUsedItem(id)
+end
+
+local function NoteUsedItemByName(item)
+    if type(item) == "number" then NoteUsedItem(item) return end
+    if type(item) ~= "string" then return end
+    local id = ItemIDFromLink(item)
+    if not id and C_Item and C_Item.GetItemInfoInstant then id = Safe(C_Item.GetItemInfoInstant, item) end
+    if not id and GetItemInfoInstant then id = Safe(GetItemInfoInstant, item) end
+    NoteUsedItem(id)
+end
+
+local function OpenedItemID()
+    if GetLootSourceInfo then
+        local guid = Safe(GetLootSourceInfo, 1)
+        if type(guid) == "string" and not IsSecret(guid) and guid:find("^Item%-") then
+            if C_Item and C_Item.GetItemIDByGUID then
+                local id = Safe(C_Item.GetItemIDByGUID, guid)
+                if type(id) == "number" then return id, "loot source" end
+            end
+        end
+    end
+    if lastUsed.id and GetTime() - lastUsed.t < 3 then return lastUsed.id, "item you just used" end
+end
+
+local function IsBoxItem(id)
+    if not id then return false end
+    if db.data.items[id] then return true end  -- you pickpocketed one of these
+    local getter = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+    local name = getter and Safe(getter, id)
+    if type(name) == "string" and not IsSecret(name) then
+        local n = name:lower()
+        return n:find("lockbox") ~= nil or n:find("junkbox") ~= nil
+    end
     return false
 end
 
 -- Items are NOT counted when the loot window opens. Each slot is remembered
--- as "pending" and only added to the list when the game fires
--- LOOT_SLOT_CLEARED for it, which only happens when the item actually goes
--- into your bags. If your bags are full the slot is never cleared, so it is
--- never counted. Reopening the same mob's loot later is not double counted.
-local pending = {}       -- [slot] = { key, name, link, icon, quality, qty }
+-- as "pending" and only counted when the game fires LOOT_SLOT_CLEARED for it,
+-- which only happens when the item actually goes into your bags. If your
+-- bags are full the slot is never cleared, so it is never counted.
+local pending = {}         -- [slot] = { key, name, link, icon, quality, qty }
+local moneySlots = {}      -- [slot] = true for coin slots in this window
 local currentGUID
+local windowCounted = false  -- has this window counted a pick / box yet?
+
+-- Coin is credited once per coin slot, only from a gold change while a
+-- pickpocket or junkbox window is open (or just after you looted its coin
+-- and closed it). Gold from anything else is never counted.
+local coinCredits, coinCleared, coinCredited = 0, 0, 0
+local coinGraceUntil, coinKind = 0, nil
 
 local function TargetGUID()
     local g = Safe(UnitGUID, "target")
@@ -147,31 +317,53 @@ local function TargetGUID()
     return g
 end
 
-local function CountPick()
-    if currentGUID then
-        if countedGUIDs[currentGUID] then return end
-        countedGUIDs[currentGUID] = true
+local function CountWindow()
+    if windowCounted then return end
+    windowCounted = true
+    if lootKind == "box" then
+        BothData(function(d) d.box.opened = d.box.opened + 1 end)
+        return
     end
-    db.data.picks = db.data.picks + 1
+    if currentGUID then
+        local t = db.recent[currentGUID]
+        if t and time() - t < RECENT_SECS then
+            Log("same mob as before, not counted as a new pick")
+            return
+        end
+        db.recent[currentGUID] = time()
+    end
+    BothData(function(d) d.picks = d.picks + 1 end)
 end
 
 local function RecordLoot()
-    if lootHandled then return end
-    local isPP, why = IsPickPocketLoot()
-    if not isPP then return end
-    lootHandled = true
-    pendingUntil = 0
-    wipe(pending)
-    currentGUID = TargetGUID()
+    if lootKind then return end
+    local kind, why
+    local isPP, ppWhy = IsPickPocketLoot()
+    if isPP then
+        kind, why = "pocket", ppWhy
+    else
+        local id, how = OpenedItemID()
+        if IsBoxItem(id) then kind, why = "box", "opened item " .. tostring(id) .. " (" .. how .. ")" end
+    end
+    if not kind then return end
 
-    moneyWatchUntil = GetTime() + 3
-    lastMoney = GetMoney()
+    lootKind, coinKind = kind, kind
+    pendingUntil = 0
+    windowCounted = false
+    wipe(pending)
+    wipe(moneySlots)
+    currentGUID = (kind == "pocket") and TargetGUID() or nil
+    coinCredits, coinCleared, coinCredited = 0, 0, 0
 
     local n = Safe(GetNumLootItems) or 0
+    Log((kind == "pocket" and "pickpocket" or "junkbox") .. " loot: " .. why .. ", " .. n .. " slot(s)")
     local moneyType = (Enum and Enum.LootSlotType and Enum.LootSlotType.Money) or 2
     for slot = 1, n do
         local slotType = Safe(GetLootSlotType, slot)
-        if slotType ~= moneyType then
+        if slotType == moneyType then
+            moneySlots[slot] = true
+            coinCredits = coinCredits + 1
+        else
             local icon, name, qty, _, quality = Safe(GetLootSlotInfo, slot)
             local link = Safe(GetLootSlotLink, slot)
             if name and not IsSecret(name) then
@@ -187,41 +379,51 @@ local function RecordLoot()
 end
 
 local function OnSlotCleared(slot)
-    if not lootHandled or IsSecret(slot) then return end
+    if not lootKind or slot == nil or IsSecret(slot) then return end
+    if moneySlots[slot] then
+        moneySlots[slot] = nil
+        coinCleared = coinCleared + 1
+        return
+    end
     local p = pending[slot]
     if not p then return end
     pending[slot] = nil
-
-    local data = db.data
-    CountPick()
-    local e = data.items[p.key]
-    if not e then
-        e = { name = p.name, count = 0, quality = p.quality }
-        data.items[p.key] = e
-    end
-    e.count = e.count + p.qty
-    e.link = p.link or e.link
-    e.icon = p.icon or e.icon
-    e.quality = p.quality or e.quality
-    e.last = time()
+    CountWindow()
+    AddItem(lootKind, p)
+    Log("  looted " .. p.qty .. "x " .. p.name)
     if Refresh then Refresh() end
 end
 
 local function OnLootClosed()
+    if lootKind then
+        for _, p in pairs(pending) do Log("  left behind: " .. p.qty .. "x " .. p.name) end
+        -- coin looted but its gold change not seen yet: allow it for 2 seconds
+        coinCredits = math.max(0, coinCleared - coinCredited)
+        coinGraceUntil = GetTime() + 2
+    end
     wipe(pending)
-    lootHandled = false
+    wipe(moneySlots)
+    lootKind = nil
 end
 
 local function OnMoney()
-    if GetTime() > moneyWatchUntil then return end
     local now = GetMoney()
     local delta = now - lastMoney
     lastMoney = now
-    if delta > 0 then
-        CountPick()
-        db.data.money = db.data.money + delta
-        if Refresh then Refresh() end
-    end
+    if delta <= 0 or coinCredits <= 0 then return end
+    if not lootKind and GetTime() > coinGraceUntil then return end
+    coinCredits = coinCredits - 1
+    coinCredited = coinCredited + 1
+    local kind = lootKind or coinKind
+    local open = lootKind
+    lootKind = kind
+    CountWindow()
+    lootKind = open
+    BothData(function(d)
+        if kind == "box" then d.box.money = d.box.money + delta else d.money = d.money + delta end
+    end)
+    Log("  coin " .. CoinText(delta))
+    if Refresh then Refresh() end
 end
 
 ---------------------------------------------------------------------------
@@ -288,9 +490,11 @@ end
 
 local function ListIDs()
     local set = {}
-    for _, e in pairs(db.data.items) do
-        local id = EntryID(e)
-        if id then set[id] = true end
+    for _, list in ipairs({ db.data.items, db.data.box.items }) do
+        for _, e in pairs(list) do
+            local id = EntryID(e)
+            if id then set[id] = true end
+        end
     end
     return set
 end
@@ -404,7 +608,7 @@ pe:RegisterEvent("AUCTION_HOUSE_BROWSE_RESULTS_ADDED")
 pe:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
 pe:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
 pe:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
-pe:SetScript("OnEvent", function(_, event, ...)
+SafeScript(pe, "OnEvent", function(_, event, ...)
     if not db then return end
     local ok, err = pcall(function(...)
         if event == "AUCTION_HOUSE_SHOW" then
@@ -433,7 +637,7 @@ end)
 -- right corner), scalable (Ctrl + mouse wheel, or /gh scale 0.8), and the
 -- list scrolls with the mouse wheel.
 local ROW_H = 20
-local HEADER_H = 116   -- title bar, totals, stats line, column labels
+local HEADER_H = 138   -- title bar, view toggles, totals, stats line, column labels
 local FOOTER_H = 32
 local MAX_ROWS = 40
 local DEFAULT_W, DEFAULT_H = 360, HEADER_H + FOOTER_H + ROW_H * 10
@@ -469,9 +673,41 @@ local function RowValue(e)
     return (ah or VendorPrice(e) or 0) * e.count
 end
 
+-- What the window shows: this session or all time, and pockets, junkbox
+-- contents, or both together.
+local function ScopeData()
+    return (db.view.scope == "session") and db.session or db.data
+end
+
+local function ViewEntries(d, src)
+    d, src = d or ScopeData(), src or db.view.src
+    if src == "pockets" then return d.items end
+    if src == "boxes" then return d.box.items end
+    local merged = {}
+    for _, list in ipairs({ d.items, d.box.items }) do
+        for k, e in pairs(list) do
+            local m = merged[k]
+            if not m then
+                m = { name = e.name, link = e.link, icon = e.icon, quality = e.quality, count = 0 }
+                merged[k] = m
+            end
+            m.count = m.count + e.count
+            m.link, m.icon = m.link or e.link, m.icon or e.icon
+        end
+    end
+    return merged
+end
+
+local function ViewCoin(d, src)
+    d, src = d or ScopeData(), src or db.view.src
+    if src == "pockets" then return d.money end
+    if src == "boxes" then return d.box.money end
+    return d.money + d.box.money
+end
+
 local function SortedItems()
     local list = {}
-    for _, e in pairs(db.data.items) do list[#list + 1] = e end
+    for _, e in pairs(ViewEntries()) do list[#list + 1] = e end
     if db.sort == "name" then
         table.sort(list, function(a, b) return a.name < b.name end)
     elseif db.sort == "value" then
@@ -531,7 +767,7 @@ local function FlatButton(parent, label, tip)
     b:SetNormalFontObject("GameFontHighlightSmall")
     b:SetDisabledFontObject("GameFontDisableSmall")
     b:SetText(label)
-    b:SetScript("OnEnter", function(self)
+    SafeScript(b, "OnEnter", function(self)
         if self:IsEnabled() and self.SetBackdropColor then
             self:SetBackdropColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.16)
             self:SetBackdropBorderColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.7)
@@ -543,14 +779,47 @@ local function FlatButton(parent, label, tip)
             GameTooltip:Show()
         end
     end)
-    b:SetScript("OnLeave", function(self)
-        if self.SetBackdropColor then
+    SafeScript(b, "OnLeave", function(self)
+        if self.Paint then self:Paint() end
+        GameTooltip:Hide()
+    end)
+    b.Paint = function(self)
+        if not self.SetBackdropColor then return end
+        if self.selected then
+            self:SetBackdropColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.24)
+            self:SetBackdropBorderColor(ACCENT[1], ACCENT[2], ACCENT[3], 0.85)
+        else
             self:SetBackdropColor(1, 1, 1, 0.05)
             self:SetBackdropBorderColor(BORDER[1], BORDER[2], BORDER[3], 1)
         end
-        GameTooltip:Hide()
-    end)
+    end
     return b
+end
+
+-- A row of joined buttons where one is picked, e.g. Session | All time.
+local function Segmented(parent, options, get, set)
+    local group = { buttons = {} }
+    local prev
+    for _, o in ipairs(options) do
+        local b = FlatButton(parent, o.label, o.tip)
+        b:SetWidth(o.width)
+        b:SetHeight(18)
+        if prev then b:SetPoint("LEFT", prev, "RIGHT", -1, 0) end
+        SafeScript(b, "OnClick", function() set(o.value) end)
+        b.value = o.value
+        group.buttons[#group.buttons + 1] = b
+        prev = b
+    end
+    group.first = group.buttons[1]
+    group.last = prev
+    function group:Update()
+        local cur = get()
+        for _, b in ipairs(self.buttons) do
+            b.selected = (b.value == cur)
+            b:Paint()
+        end
+    end
+    return group
 end
 
 
@@ -584,8 +853,8 @@ local function BuildWindow()
     frame:EnableMouse(true)
     frame:SetClampedToScreen(true)
     frame:RegisterForDrag("LeftButton")
-    frame:SetScript("OnDragStart", frame.StartMoving)
-    frame:SetScript("OnDragStop", function(self)
+    SafeScript(frame, "OnDragStart", frame.StartMoving)
+    SafeScript(frame, "OnDragStop", function(self)
         self:StopMovingOrSizing()
         local a, _, ra, x, y = self:GetPoint()
         db.pos = { a, ra, x, y }
@@ -596,7 +865,7 @@ local function BuildWindow()
 
     -- Live prices: re-read TSM / scan prices every second while open.
     local sinceRefresh = 0
-    frame:SetScript("OnUpdate", function(_, elapsed)
+    SafeScript(frame, "OnUpdate", function(_, elapsed)
         sinceRefresh = sinceRefresh + elapsed
         if sinceRefresh >= (db.refreshRate or 1) then
             sinceRefresh = 0
@@ -640,9 +909,34 @@ local function BuildWindow()
     local cx = Text(close, "GameFontHighlightLarge", MUTED[1], MUTED[2], MUTED[3])
     cx:SetPoint("CENTER", 0, 1)
     cx:SetText("x")
-    close:SetScript("OnClick", function() frame:Hide() end)
-    close:SetScript("OnEnter", function() cx:SetTextColor(1, 0.35, 0.35) end)
-    close:SetScript("OnLeave", function() cx:SetTextColor(MUTED[1], MUTED[2], MUTED[3]) end)
+    SafeScript(close, "OnClick", function() frame:Hide() end)
+    SafeScript(close, "OnEnter", function() cx:SetTextColor(1, 0.35, 0.35) end)
+    SafeScript(close, "OnLeave", function() cx:SetTextColor(MUTED[1], MUTED[2], MUTED[3]) end)
+
+    -- View toggles -----------------------------------------------------
+    frame.scopeSeg = Segmented(frame, {
+        { label = "Session", value = "session", width = 58,
+          tip = { "This session", "Only what you've picked since you logged in, with gold per hour." } },
+        { label = "All time", value = "all", width = 58,
+          tip = { "All time", "Everything since the list was last reset." } },
+    }, function() return db.view.scope end, function(v) db.view.scope = v; Refresh() end)
+    frame.scopeSeg.first:SetPoint("TOPLEFT", 8, -44)
+
+    frame.srcSeg = Segmented(frame, {
+        { label = "Pockets", value = "pockets", width = 50,
+          tip = { "Pockets", "What you pickpocketed." } },
+        { label = "Boxes", value = "boxes", width = 44,
+          tip = { "Box contents", "What came out of junkboxes and lockboxes you opened." } },
+        { label = "Both", value = "both", width = 40,
+          tip = { "Both", "Pockets and box contents together." } },
+    }, function() return db.view.src end, function(v) db.view.src = v; Refresh() end)
+    frame.srcSeg.last:ClearAllPoints()
+    frame.srcSeg.last:SetPoint("TOPRIGHT", -8, -44)
+    -- lay the other two out leftwards from the right edge
+    frame.srcSeg.buttons[2]:ClearAllPoints()
+    frame.srcSeg.buttons[2]:SetPoint("RIGHT", frame.srcSeg.buttons[3], "LEFT", 1, 0)
+    frame.srcSeg.buttons[1]:ClearAllPoints()
+    frame.srcSeg.buttons[1]:SetPoint("RIGHT", frame.srcSeg.buttons[2], "LEFT", 1, 0)
 
     -- Totals cards -----------------------------------------------------
     local function Card(anchorSide)
@@ -656,10 +950,10 @@ local function BuildWindow()
         return c
     end
     frame.vendorCard = Card()
-    frame.vendorCard:SetPoint("TOPLEFT", 8, -46)
+    frame.vendorCard:SetPoint("TOPLEFT", 8, -68)
     frame.vendorCard:SetPoint("RIGHT", frame, "CENTER", -3, 0)
     frame.ahCard = Card()
-    frame.ahCard:SetPoint("TOPRIGHT", -8, -46)
+    frame.ahCard:SetPoint("TOPRIGHT", -8, -68)
     frame.ahCard:SetPoint("LEFT", frame, "CENTER", 3, 0)
     -- gold edge on the auction card, it's the number most people watch
     local edge = frame.ahCard:CreateTexture(nil, "ARTWORK")
@@ -670,8 +964,8 @@ local function BuildWindow()
 
     -- Stats line -------------------------------------------------------
     frame.stats = Text(frame, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
-    frame.stats:SetPoint("TOPLEFT", 10, -90)
-    frame.stats:SetPoint("TOPRIGHT", -10, -90)
+    frame.stats:SetPoint("TOPLEFT", 10, -114)
+    frame.stats:SetPoint("TOPRIGHT", -10, -114)
     frame.stats:SetJustifyH("LEFT")
 
     -- Column labels ----------------------------------------------------
@@ -731,7 +1025,7 @@ local function BuildWindow()
         r.ah:SetPoint("RIGHT", r, "RIGHT", COL_AH + 12, 0)
         r.ah:SetJustifyH("RIGHT")
 
-        r:SetScript("OnEnter", function(self)
+        SafeScript(r, "OnEnter", function(self)
             local e = self.entry
             if not e then return end
             GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -752,8 +1046,8 @@ local function BuildWindow()
             end
             GameTooltip:Show()
         end)
-        r:SetScript("OnLeave", function() GameTooltip:Hide() end)
-        r:SetScript("OnClick", function(self)
+        SafeScript(r, "OnLeave", function() GameTooltip:Hide() end)
+        SafeScript(r, "OnClick", function(self)
             if self.entry and self.entry.link and IsModifiedClick and IsModifiedClick("CHATLINK") then
                 ChatEdit_InsertLink(self.entry.link)
             end
@@ -773,7 +1067,7 @@ local function BuildWindow()
     frame.thumb:SetWidth(3)
 
     frame:EnableMouseWheel(true)
-    frame:SetScript("OnMouseWheel", function(_, delta)
+    SafeScript(frame, "OnMouseWheel", function(_, delta)
         if IsControlKeyDown and IsControlKeyDown() then
             db.scale = math.max(0.5, math.min(1.6, (db.scale or 1) + delta * 0.05))
             ApplyScale()
@@ -795,7 +1089,7 @@ local function BuildWindow()
     local sort = FlatButton(frame, "Sort: Most")
     sort:SetWidth(84)
     sort:SetPoint("BOTTOMLEFT", 8, 6)
-    sort:SetScript("OnClick", function()
+    SafeScript(sort, "OnClick", function()
         local idx = 1
         for i, s in ipairs(SORTS) do if s == db.sort then idx = i end end
         db.sort = SORTS[idx % #SORTS + 1]
@@ -806,13 +1100,13 @@ local function BuildWindow()
     local reset = FlatButton(frame, "Reset", { "Reset list", "Clears the pickpocket list. Saved prices are kept." })
     reset:SetWidth(60)
     reset:SetPoint("BOTTOMRIGHT", -22, 6)
-    reset:SetScript("OnClick", function() StaticPopup_Show("GRABBYHANDS_RESET") end)
+    SafeScript(reset, "OnClick", function() StaticPopup_Show("GRABBYHANDS_RESET") end)
 
     local scan = FlatButton(frame, "Scan AH", { "Scan AH",
         "Looks up the current lowest price of every item on your list. The auction house must be open." })
     scan:SetPoint("LEFT", sort, "RIGHT", 6, 0)
     scan:SetPoint("RIGHT", reset, "LEFT", -6, 0)
-    scan:SetScript("OnClick", StartScan)
+    SafeScript(scan, "OnClick", StartScan)
     frame.scanBtn = scan
 
     -- Resize grip ------------------------------------------------------
@@ -822,15 +1116,15 @@ local function BuildWindow()
     grip:SetNormalTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up")
     grip:SetHighlightTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Highlight")
     grip:SetPushedTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Down")
-    grip:SetScript("OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
-    grip:SetScript("OnMouseUp", function()
+    SafeScript(grip, "OnMouseDown", function() frame:StartSizing("BOTTOMRIGHT") end)
+    SafeScript(grip, "OnMouseUp", function()
         frame:StopMovingOrSizing()
         db.size = { math.floor(frame:GetWidth() + 0.5), math.floor(frame:GetHeight() + 0.5) }
         local a, _, ra, x, y = frame:GetPoint()
         db.pos = { a, ra, x, y }
         Refresh()
     end)
-    frame:SetScript("OnSizeChanged", function() Refresh() end)
+    SafeScript(frame, "OnSizeChanged", function() Refresh() end)
 end
 
 UpdateScanButton = function()
@@ -872,10 +1166,11 @@ end
 
 Refresh = function()
     if not frame or not frame:IsShown() then return end
-    local data = db.data
+    local data = ScopeData()
+    local src = db.view.src
     local list = SortedItems()
 
-    local total, vendorTotal, ahTotal, unpriced = 0, 0, 0, 0
+    local total, vendorTotal, ahTotal, unpriced, worth = 0, 0, 0, 0, 0
     local cache = {}
     for _, e in ipairs(list) do
         total = total + e.count
@@ -886,7 +1181,9 @@ Refresh = function()
         TrackChange(key, "ah", a)
         vendorTotal = vendorTotal + (v or 0) * e.count
         if a then ahTotal = ahTotal + a * e.count else unpriced = unpriced + 1 end
+        worth = worth + (a or v or 0) * e.count
     end
+    local coin = ViewCoin(data, src)
 
     local tsm = TSMLoaded()
     frame.vendorCard.label:SetText(tsm and "VENDOR  |cff7a7d86TSM|r" or "VENDOR")
@@ -897,9 +1194,25 @@ Refresh = function()
     end
     frame.ahCard.label:SetText(ahLabel)
     frame.ahCard.value:SetText(Coin(ahTotal))
-    frame.stats:SetText(string.format(
-        "|cffffffff%d|r picks    |cffffffff%d|r items    %s coin    since %s",
-        data.picks, total, Coin(data.money), date("%b %d", data.since)))
+    local parts = {}
+    if src ~= "boxes" then parts[#parts + 1] = "|cffffffff" .. data.picks .. "|r picks" end
+    if src ~= "pockets" then parts[#parts + 1] = "|cffffffff" .. data.box.opened .. "|r boxes" end
+    parts[#parts + 1] = "|cffffffff" .. total .. "|r items"
+    parts[#parts + 1] = Coin(coin) .. " coin"
+    if db.view.scope == "session" then
+        local secs = math.max(0, time() - data.since)
+        if secs >= 300 then
+            parts[#parts + 1] = Coin((worth + coin) * 3600 / secs) .. "/hr"
+        else
+            parts[#parts + 1] = "|cff7a7d86-/hr|r"
+        end
+        parts[#parts + 1] = string.format("%dh %02dm", math.floor(secs / 3600), math.floor(secs % 3600 / 60))
+    else
+        parts[#parts + 1] = "since " .. date("%b %d", data.since)
+    end
+    frame.stats:SetText(table.concat(parts, "   "))
+    frame.scopeSeg:Update()
+    frame.srcSeg:Update()
     frame.sortBtn:SetText(SORT_LABEL[db.sort] or "Sort: Most")
     UpdateScanButton()
 
@@ -947,7 +1260,16 @@ Refresh = function()
         frame.track:Hide()
     end
 
-    if #list == 0 then frame.empty:Show() else frame.empty:Hide() end
+    if #list == 0 then
+        if src == "boxes" then
+            frame.empty:SetText("No box contents yet. Open a junkbox you pickpocketed.")
+        else
+            frame.empty:SetText("Nothing yet. Go pick some pockets!")
+        end
+        frame.empty:Show()
+    else
+        frame.empty:Hide()
+    end
 end
 
 ResetPriceMemory = function() wipe(lastPrice); wipe(flash) end
@@ -969,14 +1291,36 @@ local function PlaceMinimapButton()
     minimapBtn:SetPoint("CENTER", Minimap, "CENTER", math.cos(angle) * radius, math.sin(angle) * radius)
 end
 
-local function ListTotals()
-    local vt, at, n = 0, 0, 0
-    for _, e in pairs(db.data.items) do
-        n = n + e.count
-        vt = vt + (VendorPrice(e) or 0) * e.count
-        at = at + (AHPrice(e) or 0) * e.count
+-- Worth of everything in a data set (pockets and box contents): auction
+-- price where known, else vendor price, plus coin.
+local function Worth(d)
+    local w = d.money + d.box.money
+    for _, e in pairs(ViewEntries(d, "both")) do
+        w = w + (AHPrice(e) or VendorPrice(e) or 0) * e.count
     end
-    return n, vt, at
+    return w
+end
+
+local function SummaryTooltip(owner, anchor)
+    GameTooltip:SetOwner(owner, anchor or "ANCHOR_LEFT")
+    GameTooltip:SetText("Grabby Hands", ACCENT[1], ACCENT[2], ACCENT[3])
+    local function block(title, d, perHour)
+        GameTooltip:AddLine(" ")
+        GameTooltip:AddLine(title, MUTED[1], MUTED[2], MUTED[3])
+        GameTooltip:AddDoubleLine("Pockets picked", d.picks, 0.8, 0.8, 0.8, 1, 1, 1)
+        GameTooltip:AddDoubleLine("Boxes opened", d.box.opened, 0.8, 0.8, 0.8, 1, 1, 1)
+        local w = Worth(d)
+        GameTooltip:AddDoubleLine("Worth", Coin(w), 0.8, 0.8, 0.8, 1, 1, 1)
+        if perHour then
+            local secs = time() - d.since
+            GameTooltip:AddDoubleLine("Per hour", secs >= 300 and Coin(w * 3600 / secs) or "-", 0.8, 0.8, 0.8, 1, 1, 1)
+        end
+    end
+    block("This session", db.session, true)
+    block("All time", db.data, false)
+    GameTooltip:AddLine(" ")
+    GameTooltip:AddLine("Click to open the list.", 0.55, 0.57, 0.62)
+    GameTooltip:Show()
 end
 
 local function BuildMinimapButton()
@@ -997,9 +1341,9 @@ local function BuildMinimapButton()
     hl:SetBlendMode("ADD")
     hl:SetAlpha(0.35)
 
-    b:SetScript("OnClick", function() Toggle() end)
-    b:SetScript("OnDragStart", function(self)
-        self:SetScript("OnUpdate", function()
+    SafeScript(b, "OnClick", function() Toggle() end)
+    SafeScript(b, "OnDragStart", function(self)
+        SafeScript(self, "OnUpdate", function()
             local mx, my = Minimap:GetCenter()
             local cx, cy = GetCursorPosition()
             local scale = Minimap:GetEffectiveScale()
@@ -1007,30 +1351,128 @@ local function BuildMinimapButton()
             PlaceMinimapButton()
         end)
     end)
-    b:SetScript("OnDragStop", function(self) self:SetScript("OnUpdate", nil) end)
-    b:SetScript("OnEnter", function(self)
-        local n, vt, at = ListTotals()
-        GameTooltip:SetOwner(self, "ANCHOR_LEFT")
-        GameTooltip:SetText("Grabby Hands", ACCENT[1], ACCENT[2], ACCENT[3])
-        GameTooltip:AddDoubleLine("Pockets picked", db.data.picks, 0.8, 0.8, 0.8, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Items", n, 0.8, 0.8, 0.8, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Vendor value", Coin(vt), 0.8, 0.8, 0.8, 1, 1, 1)
-        GameTooltip:AddDoubleLine("Auction value", Coin(at), 0.8, 0.8, 0.8, 1, 1, 1)
-        GameTooltip:AddLine(" ")
-        GameTooltip:AddLine("Click to open the list. Drag to move.", 0.55, 0.57, 0.62)
+    SafeScript(b, "OnDragStop", function(self) SafeScript(self, "OnUpdate", nil) end)
+    SafeScript(b, "OnEnter", function(self)
+        SummaryTooltip(self, "ANCHOR_LEFT")
+        GameTooltip:AddLine("Drag to move.", 0.55, 0.57, 0.62)
         GameTooltip:Show()
     end)
-    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    SafeScript(b, "OnLeave", function() GameTooltip:Hide() end)
 
     PlaceMinimapButton()
     if db.minimap.hide then b:Hide() end
 end
 
 ---------------------------------------------------------------------------
+-- /gh report: a copy window with what Grabby Hands saw, to paste when
+-- something looks wrong. Nothing is printed to chat.
+---------------------------------------------------------------------------
+local reportFrame
+
+local function Meta(field)
+    local get = (C_AddOns and C_AddOns.GetAddOnMetadata) or GetAddOnMetadata
+    return get and Safe(get, ADDON, field) or "?"
+end
+
+local function ReportText()
+    local out = {}
+    local function add(...) out[#out + 1] = table.concat({ ... }, "") end
+    local ver, build, _, iface = "?", "?", nil, "?"
+    if GetBuildInfo then ver, build, _, iface = GetBuildInfo() end
+    add("Grabby Hands ", tostring(Meta("Version")), "  |  client ", tostring(ver), " (", tostring(build), "), interface ", tostring(iface))
+    add("Data version ", tostring(db.schema), "  |  TSM ", TSMLoaded() and "yes" or "no",
+        "  |  Auctionator ", (Auctionator and "yes" or "no"), "  |  auction source ", db.tsmAH or DEFAULT_TSM_AH)
+    add("Showing ", db.view.scope, " / ", db.view.src, "  |  sort ", db.sort)
+    for _, pair in ipairs({ { "All time", db.data }, { "Session", db.session } }) do
+        local d = pair[2]
+        local n, bn = 0, 0
+        for _ in pairs(d.items) do n = n + 1 end
+        for _ in pairs(d.box.items) do bn = bn + 1 end
+        add(pair[1], ": ", d.picks, " picks, ", n, " item types, ", d.money, "c coin | ",
+            d.box.opened, " boxes, ", bn, " item types, ", d.box.money, "c coin | since ", date("%Y-%m-%d %H:%M", d.since))
+    end
+    add("")
+    add("Recent activity:")
+    if #LOG == 0 then add("  (nothing yet this login)") end
+    for _, line in ipairs(LOG) do add("  ", line) end
+    add("")
+    add("Errors:")
+    if #db.errors == 0 then add("  none") end
+    for _, e in ipairs(db.errors) do
+        add("  ", date("%Y-%m-%d %H:%M", e.t), "  x", e.n or 1, "  ", e.msg)
+    end
+    return table.concat(out, "\n")
+end
+
+ShowReport = function()
+    if not reportFrame then
+        local f = CreateFrame("Frame", "GrabbyHandsReport", UIParent, "BackdropTemplate")
+        reportFrame = f
+        f:SetSize(520, 360)
+        f:SetPoint("CENTER")
+        f:SetFrameStrata("DIALOG")
+        Skin(f, BG, BORDER)
+        f:EnableMouse(true)
+        f:SetMovable(true)
+        f:RegisterForDrag("LeftButton")
+        SafeScript(f, "OnDragStart", f.StartMoving)
+        SafeScript(f, "OnDragStop", f.StopMovingOrSizing)
+
+        local title = Text(f, "GameFontNormal", ACCENT[1], ACCENT[2], ACCENT[3])
+        title:SetPoint("TOPLEFT", 12, -10)
+        title:SetText("Grabby Hands report")
+        local hint = Text(f, "GameFontHighlightSmall", MUTED[1], MUTED[2], MUTED[3])
+        hint:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -3)
+        hint:SetText("Press Ctrl+C to copy, then paste it to Claude.")
+
+        local close = FlatButton(f, "Close")
+        close:SetWidth(60)
+        close:SetPoint("TOPRIGHT", -10, -10)
+        SafeScript(close, "OnClick", function() f:Hide() end)
+
+        local scroll = CreateFrame("ScrollFrame", "GrabbyHandsReportScroll", f, "UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT", 12, -46)
+        scroll:SetPoint("BOTTOMRIGHT", -30, 12)
+        local box = CreateFrame("EditBox", nil, scroll)
+        box:SetMultiLine(true)
+        box:SetAutoFocus(false)
+        box:SetFontObject("GameFontHighlightSmall")
+        box:SetWidth(470)
+        scroll:SetScrollChild(box)
+        SafeScript(box, "OnEscapePressed", function(self) self:ClearFocus() end)
+        -- keep the text as it is if someone types in it
+        SafeScript(box, "OnTextChanged", function(self, user)
+            if user then self:SetText(f.text or ""); self:HighlightText() end
+        end)
+        f.box = box
+    end
+    reportFrame.text = ReportText()
+    reportFrame:Show()
+    reportFrame.box:SetText(reportFrame.text)
+    reportFrame.box:SetFocus()
+    reportFrame.box:HighlightText()
+end
+
+---------------------------------------------------------------------------
+-- The game's AddOns menu by the minimap (named in GrabbyHands.toc)
+---------------------------------------------------------------------------
+function GrabbyHands_OnAddonCompartmentClick()
+    Guard(Toggle)()
+end
+
+function GrabbyHands_OnAddonCompartmentEnter(_, button)
+    Guard(function() if db then SummaryTooltip(button or UIParent, "ANCHOR_LEFT") end end)()
+end
+
+function GrabbyHands_OnAddonCompartmentLeave()
+    GameTooltip:Hide()
+end
+
+---------------------------------------------------------------------------
 -- Reset confirmation
 ---------------------------------------------------------------------------
 StaticPopupDialogs["GRABBYHANDS_RESET"] = {
-    text = "Clear your Grabby Hands pickpocket list?",
+    text = "Clear your Grabby Hands list? This clears all time and this session. Saved prices are kept.",
     button1 = YES or "Yes",
     button2 = NO or "No",
     OnAccept = function() ResetList() end,
@@ -1045,7 +1487,7 @@ StaticPopupDialogs["GRABBYHANDS_RESET"] = {
 ---------------------------------------------------------------------------
 SLASH_GRABBYHANDS1 = "/gh"
 SLASH_GRABBYHANDS2 = "/grabbyhands"
-SlashCmdList["GRABBYHANDS"] = function(msg)
+SlashCmdList["GRABBYHANDS"] = Guard(function(msg)
     local raw = (msg or ""):match("^%s*(.-)%s*$")
     msg = raw:lower()
     local cmd, arg = raw:match("^(%S+)%s+(.+)$")
@@ -1060,9 +1502,17 @@ SlashCmdList["GRABBYHANDS"] = function(msg)
         if Refresh then Refresh() end
     elseif msg == "reset" then
         StaticPopup_Show("GRABBYHANDS_RESET")
+    elseif msg == "newsession" then
+        NewSession()
+        print("|cff88ccffGrabby Hands:|r started a new session.")
+    elseif msg == "report" then
+        ShowReport()
     elseif msg == "print" then
         local list = SortedItems()
-        print(string.format("|cff88ccffGrabby Hands:|r %d pockets picked, %s coin", db.data.picks, CoinText(db.data.money)))
+        local d = ScopeData()
+        print(string.format("|cff88ccffGrabby Hands:|r %s, %s: %d pockets picked, %d boxes opened, %s coin",
+            db.view.scope == "session" and "this session" or "all time", db.view.src,
+            d.picks, d.box.opened, CoinText(ViewCoin(d))))
         if #list == 0 then print("  (nothing yet)") end
         local vt, at = 0, 0
         for _, e in ipairs(list) do
@@ -1099,34 +1549,50 @@ SlashCmdList["GRABBYHANDS"] = function(msg)
     elseif msg == "scan" then
         StartScan()
     elseif msg == "help" then
-        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh print  list in chat   /gh scan  AH prices   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
+        print("|cff88ccffGrabby Hands:|r /gh  open list   /gh reset  clear list   /gh newsession   /gh print  list in chat   /gh scan  AH prices   /gh report   /gh scale 0.8   /gh resetwindow   /gh minimap   /gh source <TSM price>  e.g. DBMinBuyout")
     else
         Toggle()
     end
-end
+end)
 
 ---------------------------------------------------------------------------
 -- Events
 ---------------------------------------------------------------------------
 local ev = CreateFrame("Frame")
-ev:RegisterEvent("ADDON_LOADED")
-ev:RegisterEvent("PLAYER_LOGIN")
-ev:RegisterEvent("UNIT_SPELLCAST_SENT")
-ev:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
-ev:RegisterEvent("LOOT_READY")
-ev:RegisterEvent("LOOT_OPENED")
-ev:RegisterEvent("LOOT_SLOT_CLEARED")
-ev:RegisterEvent("LOOT_CLOSED")
-ev:RegisterEvent("PLAYER_MONEY")
-ev:SetScript("OnEvent", function(_, event, ...)
+for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_ENTERING_WORLD", "UNIT_SPELLCAST_SENT",
+    "UNIT_SPELLCAST_SUCCEEDED", "LOOT_READY", "LOOT_OPENED", "LOOT_SLOT_CLEARED", "LOOT_CLOSED",
+    "PLAYER_MONEY" }) do
+    ev:RegisterEvent(e)
+end
+
+local hooked = false
+local function HookItemUse()
+    if hooked or not hooksecurefunc then return end
+    hooked = true
+    if C_Container and C_Container.UseContainerItem then
+        hooksecurefunc(C_Container, "UseContainerItem", Guard(NoteUsedBagSlot))
+    end
+    if UseContainerItem then hooksecurefunc("UseContainerItem", Guard(NoteUsedBagSlot)) end
+    if UseItemByName then hooksecurefunc("UseItemByName", Guard(NoteUsedItemByName)) end
+    if C_Item and C_Item.UseItemByName then hooksecurefunc(C_Item, "UseItemByName", Guard(NoteUsedItemByName)) end
+end
+
+SafeScript(ev, "OnEvent", function(_, event, ...)
     if event == "ADDON_LOADED" then
         if ... == ADDON then InitDB() end
     elseif event == "PLAYER_LOGIN" then
         if not db then InitDB() end
         PICK_POCKET_NAME = SpellName(PICK_POCKET_ID)
-        pcall(BuildMinimapButton)
+        lastMoney = GetMoney()
+        HookItemUse()
+        Guard(BuildMinimapButton)()
+        Log("logged in")
     elseif not db then
         return
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        local isInitialLogin = ...
+        if isInitialLogin == true then NewSession() end
+        lastMoney = GetMoney()
     elseif event == "UNIT_SPELLCAST_SENT" then
         local unit, _, _, spellID = ...
         if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3 end
@@ -1134,12 +1600,12 @@ ev:SetScript("OnEvent", function(_, event, ...)
         local unit, _, spellID = ...
         if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3 end
     elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
-        pcall(RecordLoot)
+        RecordLoot()
     elseif event == "LOOT_SLOT_CLEARED" then
-        pcall(OnSlotCleared, ...)
+        OnSlotCleared(...)
     elseif event == "LOOT_CLOSED" then
-        pcall(OnLootClosed)
+        OnLootClosed()
     elseif event == "PLAYER_MONEY" then
-        pcall(OnMoney)
+        OnMoney()
     end
 end)
