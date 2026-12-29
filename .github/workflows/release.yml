@@ -76,3 +76,17 @@ jobs:
           gh release edit "$tag" --notes-file body.md
         env:
           GH_TOKEN: ${{ github.token }}
+
+      - name: Save the CurseForge result to the ci-status branch
+        if: always() && (steps.ver.outputs.exists == 'false' || steps.ver.outputs.retry == 'true')
+        run: |
+          { echo "version ${{ steps.ver.outputs.version }}  outcome ${{ steps.cf.outcome }}  $(date -u +%FT%TZ)"; cat cf.log 2>/dev/null; } > /tmp/curseforge.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch -q origin ci-status && git checkout -q -B ci-status origin/ci-status || git checkout -q --orphan ci-status
+          git rm -rq --cached . >/dev/null 2>&1 || true
+          cp /tmp/curseforge.txt curseforge.txt
+          git add curseforge.txt
+          git commit -qm "CurseForge result for v${{ steps.ver.outputs.version }}"
+          git push -q origin ci-status
+
