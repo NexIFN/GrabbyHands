@@ -41,25 +41,18 @@ def call(url, data=None, ctype=None):
     with urllib.request.urlopen(req, timeout=120) as r:
         return r.status, r.read().decode(errors="replace")
 
-# Find WoW Forever's game version on CurseForge (the client is 1.60.x).
+# Tag the WoW Forever game version that matches the .toc's Interface number
+# (16001 -> 1.60.1), like Gilded Ledger does. "Newest" would pick a PTR patch.
+FOREVER_TYPE = 88568  # CurseForge's version type for WoW: Forever
+
 def pick_version():
-    _, vt = call("https://wow.curseforge.com/api/game/version-types")
-    types = json.loads(vt)
+    iface = re.search(r"^## Interface:\s*(\d+)", toc, re.M).group(1)
+    n = int(iface)
+    wanted = "%d.%d.%d" % (n // 10000, n // 100 % 100, n % 100)
     _, vs = call("https://wow.curseforge.com/api/game/versions")
-    versions = json.loads(vs)
-    tname = {t.get("id"): t.get("name") for t in types}
-    print("Version types:", "; ".join(f'{t.get("id")}={t.get("name")}' for t in types))
-    cands = [v for v in versions if "forever" in str(tname.get(v.get("gameVersionTypeID"), "")).lower()
-             or "forever" in str(v.get("name", "")).lower()]
-    if not cands:
-        cands = [v for v in versions if str(v.get("name", "")).startswith("1.60")]
-    for v in cands:
-        print("Candidate:", v.get("id"), v.get("name"), "type", v.get("gameVersionTypeID"), tname.get(v.get("gameVersionTypeID")))
-    if not cands:
-        return None
-    def key(v):
-        return [int(x) if x.isdigit() else 0 for x in re.split(r"[.]", str(v.get("name", "0")))]
-    return max(cands, key=key)
+    known = {v.get("name"): v for v in json.loads(vs) if v.get("gameVersionTypeID") == FOREVER_TYPE}
+    print("Interface", iface, "->", wanted, "| CurseForge Forever versions:", sorted(known))
+    return known.get(wanted)
 
 try:
     chosen = pick_version()
