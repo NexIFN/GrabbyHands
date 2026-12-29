@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: Grabby Hands
+## Notes: Keeps a list of everything you pickpocket. /gh to open, /gh reset to clear.
+## Author: Flint
+## IconTexture: Interface\AddOns\GrabbyHands\Media\GrabbyHands
+## Version: 2.3.0
+## OptionalDeps: TradeSkillMaster, Auctionator
+## SavedVariables: GrabbyHandsDB, StickyFingersDB
+
+GrabbyHands.lua
