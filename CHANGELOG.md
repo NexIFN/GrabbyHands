@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.6.1
+- Fixed mob timers not counting down on WoW Forever's nameplates
+- Fixed a corpse looted while stealthed sometimes counting as a pickpocket
+- Fixed corpse loot counting as box contents right after using an item
+- Coin counts can no longer be thrown off by a missed gold update
+- Coin icons and window backgrounds now use the game's own WoW Forever art
+- Lockpicking skill is read correctly on WoW Forever
+- Lockbox button no longer gets stuck on a box the game won't open
+- Sorting by value no longer writes extra data into your saved list
+
 ## 2.6.0
 - Timers on mobs you've picked: a countdown on their nameplate until their pockets refill (10 minutes, change it with /gh marks 12)
 - Works in dungeons too, where the timer stays on the mob's nameplate while it's showing

@@ -24,6 +24,22 @@ local function Safe(fn, ...)
     return nil
 end
 
+-- true / false from a game call, or nil when the answer is hidden from addons
+local function Truthy(fn, ...)
+    if not fn then return nil end
+    local ok, v = pcall(fn, ...)
+    if not ok or v == nil or IsSecret(v) then return nil end
+    local ok2, b = pcall(function() return v and true or false end)
+    if ok2 then return b end
+    return nil
+end
+
+local function IsRogue()
+    local ok, _, class = pcall(UnitClass, "player")
+    if not ok or class == nil or IsSecret(class) then return false end
+    return class == "ROGUE"
+end
+
 local function SpellName(id)
     if C_Spell and C_Spell.GetSpellName then
         return Safe(C_Spell.GetSpellName, id)
@@ -238,6 +254,7 @@ end
 -- It is junkbox loot when the thing being looted is an item you have
 -- pickpocketed before, or any lockbox or junkbox.
 local pendingUntil = 0
+local castEventsSeen = false  -- once the game has reported a Pick Pocket cast, the stealth backup is off
 local lootKind            -- "pocket", "box" or nil
 local lastMoney = 0
 
@@ -259,6 +276,9 @@ end
 local function IsPickPocketLoot()
     if IsFishingLoot and Safe(IsFishingLoot) then return false end
     if GetTime() <= pendingUntil then return true, "Pick Pocket cast" end
+    -- backup for clients that don't report the cast: looting a living, hostile target while stealthed.
+    -- Off once a cast has been seen, since a corpse looted while targeting a live mob would also match it.
+    if castEventsSeen then return false end
     local stealthed = IsStealthed and Safe(IsStealthed)
     if stealthed == true and LivingHostileTarget() then return true, "stealthed, living target" end
     return false
@@ -352,13 +372,24 @@ local function CountWindow()
     BothData(function(d) d.picks = d.picks + 1 end)
 end
 
-local function RecordLoot()
-    if lootKind then return end
+-- isFromItem: from LOOT_OPENED (nil from LOOT_READY, which doesn't say)
+local function RecordLoot(isFromItem)
+    if lootKind then
+        -- the game says this loot isn't from an item: it isn't a box (a corpse looted just after using an item)
+        if lootKind == "box" and isFromItem == false and not windowCounted then
+            Log("  not from an item after all: not counted as a box")
+            wipe(pending)
+            wipe(moneySlots)
+            coinCredits = 0
+            lootKind = nil
+        end
+        return
+    end
     local kind, why
     local isPP, ppWhy = IsPickPocketLoot()
     if isPP then
         kind, why = "pocket", ppWhy
-    else
+    elseif isFromItem ~= false then
         local id, how = OpenedItemID()
         if IsBoxItem(id) then kind, why = "box", "opened item " .. tostring(id) .. " (" .. how .. ")" end
     end
@@ -371,6 +402,7 @@ local function RecordLoot()
     wipe(moneySlots)
     currentGUID = (kind == "pocket") and TargetGUID() or nil
     coinCredits, coinCleared, coinCredited = 0, 0, 0
+    lastMoney = GetMoney()
 
     local n = Safe(GetNumLootItems) or 0
     Log((kind == "pocket" and "pickpocket" or "junkbox") .. " loot: " .. why .. ", " .. n .. " slot(s)")
@@ -591,15 +623,16 @@ local function ScanNext()
         return
     end
     if C_AuctionHouse.IsThrottledMessageSystemReady and not C_AuctionHouse.IsThrottledMessageSystemReady() then
-        C_Timer.After(0.5, ScanNext)
+        C_Timer.After(0.5, Guard(ScanNext))
         return
     end
     local id = table.remove(scanQueue, 1)
     local key = C_AuctionHouse.MakeItemKey(id)
     local priceSort = (Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price) or 0
-    local ok = pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = priceSort, reverseSort = false } }, false)
+    local sent = pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = priceSort, reverseSort = false } }, false)
+    if not sent then Log("AH search failed for item " .. tostring(id)) end
     if UpdateScanButton then UpdateScanButton() end
-    C_Timer.After(1.5, ScanNext)
+    C_Timer.After(1.5, Guard(ScanNext))
 end
 
 local function StartScan()
@@ -663,7 +696,7 @@ local FOOTER_H = 32
 local MAX_ROWS = 40
 local DEFAULT_W, DEFAULT_H = 360, HEADER_H + FOOTER_H + ROW_H * 10
 local MIN_W, MIN_H, MAX_W, MAX_H = 300, HEADER_H + FOOTER_H + ROW_H * 3, 640, HEADER_H + FOOTER_H + ROW_H * MAX_ROWS
-local WHITE = "Interface\\Buttons\\WHITE8X8"
+local WHITE = "Interface\\ChatFrame\\ChatFrameBackground"  -- plain flat texture, used by Forever's chat frames
 
 local ACCENT = { 1, 0.82, 0.28 }           -- rogue gold
 local BG     = { 0.05, 0.055, 0.07, 0.95 }
@@ -672,9 +705,14 @@ local BORDER = { 0.2, 0.21, 0.26, 1 }
 local MUTED  = { 0.68, 0.70, 0.75 }
 local TEXT   = { 0.93, 0.93, 0.95 }
 
-local GOLD = "|TInterface\\MoneyFrame\\UI-GoldIcon:10:10:1:0|t"
-local SILVER = "|TInterface\\MoneyFrame\\UI-SilverIcon:10:10:1:0|t"
-local COPPER = "|TInterface\\MoneyFrame\\UI-CopperIcon:10:10:1:0|t"
+local function CoinIcon(atlas)
+    if CreateAtlasMarkup then
+        local ok, m = pcall(CreateAtlasMarkup, atlas, 10, 10, 1, 0)
+        if ok and type(m) == "string" then return m end
+    end
+    return "|A:" .. atlas .. ":10:10:1:0|a"
+end
+local GOLD, SILVER, COPPER = CoinIcon("coin-gold"), CoinIcon("coin-silver"), CoinIcon("coin-copper")
 
 -- Short money text: "12g 34s", "5s 20c", "8c", or a grey dash.
 local function Coin(c)
@@ -732,9 +770,10 @@ local function SortedItems()
     if db.sort == "name" then
         table.sort(list, function(a, b) return a.name < b.name end)
     elseif db.sort == "value" then
-        for _, e in ipairs(list) do e._v = RowValue(e) end
+        local v = {}
+        for _, e in ipairs(list) do v[e] = RowValue(e) end
         table.sort(list, function(a, b)
-            if a._v ~= b._v then return a._v > b._v end
+            if v[a] ~= v[b] then return v[a] > v[b] end
             return a.name < b.name
         end)
     else
@@ -980,7 +1019,7 @@ local function BuildWindow()
     frame.srcSeg.buttons[1]:SetPoint("RIGHT", frame.srcSeg.buttons[2], "LEFT", 1, 0)
 
     -- Totals cards -----------------------------------------------------
-    local function Card(anchorSide)
+    local function Card()
         local c = CreateFrame("Frame", nil, frame, "BackdropTemplate")
         c:SetHeight(38)
         Skin(c, CARD, { 1, 1, 1, 0.06 })
@@ -1427,7 +1466,7 @@ do
         local name = spellName(PICK_LOCK) or "Pick Lock"
         if C_Spell and C_Spell.GetSpellInfo and Safe(C_Spell.GetSpellInfo, name) then return true end
         if GetSpellInfo and Safe(GetSpellInfo, name) then return true end
-        return UnitClass and select(2, UnitClass("player")) == "ROGUE" or false
+        return IsRogue()
     end
     Lockbox.CanPick = canPick
 
@@ -1482,6 +1521,16 @@ do
         if C_SkillInfo and C_SkillInfo.GetSkillLineInfoByID then
             local t = Safe(C_SkillInfo.GetSkillLineInfoByID, LOCK_SKILL_LINE)
             if type(t) == "table" and not IsSecret(t.rank) then rank = tonumber(t.rank) end
+        end
+        if not rank and C_SkillInfo and C_SkillInfo.GetNumSkillLines and C_SkillInfo.GetSkillLineInfo then
+            for i = 1, Safe(C_SkillInfo.GetNumSkillLines) or 0 do
+                local t = Safe(C_SkillInfo.GetSkillLineInfo, i)
+                if type(t) == "table" and type(t.name) == "string" and not IsSecret(t.name)
+                    and t.name:lower():find("lockpick", 1, true) and not IsSecret(t.rank) then
+                    rank = tonumber(t.rank)
+                    break
+                end
+            end
         end
         if not rank and GetNumSkillLines and GetSkillLineInfo then
             for i = 1, Safe(GetNumSkillLines) or 0 do
@@ -1696,7 +1745,8 @@ do
         b:HookScript("OnLeave", Guard(function(self) self.hover = false; self:Paint(); GameTooltip:Hide() end))
         b:HookScript("PreClick", Guard(function()
             -- a click while still casting (or looting) is just early, not a refusal
-            local busy = (UnitCastingInfo and UnitCastingInfo("player")) or (UnitChannelInfo and UnitChannelInfo("player"))
+            -- hidden answers count as "not busy", so a refusal can still be noticed
+            local busy = Truthy(UnitCastingInfo, "player") or Truthy(UnitChannelInfo, "player")
             lastClick = { t = GetTime(), busy = busy and true or false }
         end))
         p.action = b
@@ -1983,6 +2033,7 @@ do
     local picked, plates = {}, {}           -- guid -> GetTime() of the pick; nameplate -> { t, guid }
     local own = setmetatable({}, { __mode = "k" })  -- our badge per nameplate (nothing stored on the game's frames)
     local sent = { name = nil, t = 0, done = true }
+    local onScreen = {}                      -- nameplate unit tokens showing now (from NAME_PLATE_UNIT_ADDED/REMOVED)
     local pend                               -- a successful cast waiting to see whether a loot window opens
 
     local function plain(v) if v == nil or IsSecret(v) then return nil end return v end
@@ -2086,11 +2137,8 @@ do
             for _, b in pairs(own) do b:Hide() end
             return
         end
-        local NP = rawget(_G, "C_NamePlate")
-        for _, plate in ipairs(NP and NP.GetNamePlates and NP.GetNamePlates() or {}) do
-            local unit = plate.namePlateUnitToken or (type(plate.UnitFrame) == "table" and plate.UnitFrame.unit)
-            if unit then Marks.UpdateUnit(unit) elseif own[plate] then own[plate]:Hide() end
-        end
+        -- by the units we were told about, not by reading Blizzard's nameplate frames (their fields differ by client)
+        for unit in pairs(onScreen) do Marks.UpdateUnit(unit) end
     end
 
     function Marks.Remember(unit, when)
@@ -2205,8 +2253,10 @@ do
                 count(n or sent.name, "nopockets")
             end
         elseif event == "NAME_PLATE_UNIT_ADDED" then
+            if type(a1) == "string" and not IsSecret(a1) then onScreen[a1] = true end
             Marks.UpdateUnit(a1)
         elseif event == "NAME_PLATE_UNIT_REMOVED" then
+            if type(a1) == "string" and not IsSecret(a1) then onScreen[a1] = nil end
             local p = plateOf(a1)
             if not p then return end
             if own[p] then own[p]:Hide() end
@@ -2655,12 +2705,15 @@ SafeScript(ev, "OnEvent", function(_, event, ...)
         lastMoney = GetMoney()
     elseif event == "UNIT_SPELLCAST_SENT" then
         local unit, _, _, spellID = ...
-        if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3 end
+        if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3; castEventsSeen = true end
     elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
         local unit, _, spellID = ...
-        if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3 end
-    elseif event == "LOOT_READY" or event == "LOOT_OPENED" then
+        if unit == "player" and IsPickPocketSpell(spellID) then pendingUntil = GetTime() + 3; castEventsSeen = true end
+    elseif event == "LOOT_READY" then
         RecordLoot()
+    elseif event == "LOOT_OPENED" then
+        local _, isFromItem = ...
+        RecordLoot(isFromItem)
     elseif event == "LOOT_SLOT_CLEARED" then
         OnSlotCleared(...)
     elseif event == "LOOT_CLOSED" then
